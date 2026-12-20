@@ -1,0 +1,122 @@
+/* 司天监·鎏金玄卷 严格命名空间与功能语义色彩变量 */
+.tianyi-root {
+  --c-surface: #13141a;
+  --c-surface-elevated: #1b1d26;
+  --c-surface-sunken: #0d0e13;
+  --c-surface-hover: #252836;
+  --c-primary: #d8b365;
+  --c-primary-strong: #efd28d;
+  --c-primary-muted: rgba(216, 179, 101, 0.14);
+  --c-accent-seal: #c83e37;
+  --c-accent-seal-hover: #df4d45;
+  --c-accent-seal-muted: rgba(200, 62, 55, 0.18);
+  --c-success: #45b28d;
+  --c-success-muted: rgba(69, 178, 141, 0.15);
+  --c-warning: #e09f3e;
+  --c-danger: #de5b54;
+  --c-text: #efeae0;
+  --c-text-secondary: #c5bea9;
+  --c-text-muted: #8b8577;
+  --c-border: rgba(216, 179, 101, 0.22);
+  --c-border-strong: rgba(216, 179, 101, 0.5);
+  --c-overlay: rgba(6, 7, 10, 0.72);
+
+  font-family:
+    'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', system-ui, -apple-system, sans-serif;
+  color: var(--c-text);
+  line-height: 1.5;
+  box-sizing: border-box;
+}
+
+.tianyi-root *,
+.tianyi-root *::before,
+.tianyi-root *::after {
+  box-sizing: border-box;
+}
+
+.tianyi-serif {
+  font-family: 'Noto Serif SC', 'Source Han Serif SC', 'Songti SC', 'STSong', 'SimSun', serif;
+}
+
+/* 自定义细滚动条 */
+.tianyi-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.tianyi-scroll::-webkit-scrollbar-track {
+  background: rgba(0, 0, 0, 0.2);
+  border-radius: 4px;
+}
+
+.tianyi-scroll::-webkit-scrollbar-thumb {
+  background: rgba(216, 179, 101, 0.3);
+  border-radius: 4px;
+}
+
+.tianyi-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(216, 179, 101, 0.55);
+}
+
+/* 正文前 <confirm> 块的无正则轻量显示折叠与隐藏 */
+body.tianyi-confirm-hide .mes_text confirm {
+  display: none !important;
+}
+
+body.tianyi-confirm-fold .mes_text confirm {
+  display: inline-block !important;
+  position: relative;
+  max-height: 24px;
+  overflow: hidden;
+  padding: 2px 10px;
+  margin: 0 0 8px 0;
+  border-radius: 999px;
+  border: 1px solid rgba(216, 179, 101, 0.35);
+  background: rgba(20, 22, 29, 0.85);
+  color: transparent !important;
+  font-size: 0 !important;
+  line-height: 20px !important;
+  vertical-align: middle;
+  cursor: pointer;
+  transition:
+    max-height 0.25s ease,
+    padding 0.2s ease,
+    border-radius 0.2s ease;
+}
+
+body.tianyi-confirm-fold .mes_text confirm * {
+  display: none;
+}
+
+body.tianyi-confirm-fold .mes_text confirm::before {
+  content: '✦ 天意已核验（悬停查看详情）';
+  color: #d8b365;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+body.tianyi-confirm-fold .mes_text confirm:hover {
+  display: block !important;
+  max-height: 600px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  color: #d6cfc0 !important;
+  font-size: 12.5px !important;
+  line-height: 1.6 !important;
+  white-space: pre-wrap;
+}
+
+body.tianyi-confirm-fold .mes_text confirm:hover * {
+  display: revert;
+}
+
+body.tianyi-confirm-fold .mes_text confirm:hover::before {
+  display: block;
+  content: '✦ 天意因果核验记录';
+  margin-bottom: 6px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid rgba(216, 179, 101, 0.22);
+  font-weight: 600;
+}

@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<style>
+html, body { margin: 0; background: transparent; }
+body { display: flow-root; }
+/* 可调：目录高度、默认展开数量见脚本顶部。所有组件样式均限定在自身内部。 */
+.wr-shell {
+  --wr-list-height: 296px;
+  --wr-surface: #111d19;
+  --wr-heading: #eee6d6;
+  --wr-text: #c8d0c6;
+  --wr-muted: #96a99d;
+  --wr-accent: #d2b984;
+  --wr-line: rgba(208,185,135,.19);
+  --wr-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", "SimSun", serif;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 760px;
+  margin: 10px auto;
+  color: var(--wr-text);
+  font-family: "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 14px;
+  line-height: 1.65;
+  text-align: left;
+  color-scheme: dark;
+  container-type: inline-size;
+}
+.wr-shell *, .wr-shell *::before, .wr-shell *::after { box-sizing: border-box; }
+.wr-shell [hidden] { display: none !important; }
+.wr-shell button, .wr-shell input { font: inherit; }
+.wr-shell button, .wr-shell summary { -webkit-tap-highlight-color: transparent; }
+.wr-shell summary { list-style: none; cursor: pointer; }
+.wr-shell summary::-webkit-details-marker { display: none; }
+.wr-shell summary::marker { content: ""; }
+.wr-shell svg { flex: none; display: block; }
+.wr-shell button:focus-visible, .wr-shell summary:focus-visible,
+.wr-shell .wr-list:focus-visible { outline: 2px solid var(--wr-accent); outline-offset: -3px; }
+.wr-shell .wr-book {
+  overflow: hidden;
+  border: 1px solid var(--wr-line);
+  border-radius: 14px;
+  background: var(--wr-surface);
+  box-shadow: 0 8px 26px rgba(0,0,0,.16), inset 0 1px rgba(243,223,177,.06);
+}
+.wr-shell .wr-cover {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 92px;
+  padding: 19px 24px;
+  background: radial-gradient(ellipse at 10% 0%, rgba(107,134,109,.13), transparent 72%);
+  user-select: none;
+}
+.wr-shell .wr-cover::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  top: -105px;
+  right: 100px;
+  width: 218px;
+  height: 218px;
+  border: 1px solid rgba(210,185,132,.07);
+  border-radius: 50%;
+  box-shadow: 0 0 0 19px rgba(210,185,132,.025), 0 0 0 38px rgba(210,185,132,.018);
+  pointer-events: none;
+}
+.wr-shell .wr-cover:hover { background-color: rgba(210,185,132,.025); }
+.wr-shell .wr-emblem { width: 45px; height: 45px; color: var(--wr-accent); }
+.wr-shell .wr-heading { flex: 1; min-width: 0; }
+.wr-shell .wr-eyebrow { display: block; margin-bottom: 3px; font-size: 10px; letter-spacing: 2px; color: var(--wr-muted); }
+.wr-shell .wr-name { display: block; color: var(--wr-heading); font-family: var(--wr-serif); font-size: 25px; line-height: 1.3; letter-spacing: 4px; font-weight: 600; }
+.wr-shell .wr-cover-side { display: flex; align-items: center; gap: 23px; flex: none; }
+.wr-shell .wr-tally { display: flex; flex-direction: column; align-items: center; line-height: 1.15; }
+.wr-shell .wr-count { color: var(--wr-accent); font: 30px/1.05 Georgia, "Times New Roman", serif; font-variant-numeric: tabular-nums; }
+.wr-shell .wr-count-label { margin-top: 5px; color: var(--wr-muted); font-size: 10px; letter-spacing: 1px; }
+.wr-shell .wr-fold { display: flex; align-items: center; gap: 5px; color: var(--wr-muted); font-size: 11px; }
+.wr-shell .wr-chevron { width: 14px; height: 14px; transition: transform .2s ease; }
+.wr-shell .wr-book[open] > .wr-cover .wr-chevron { transform: rotate(180deg); }
+.wr-shell .wr-when-closed, .wr-shell .wr-book:not([open]) > .wr-cover .wr-when-open { display: none; }
+.wr-shell .wr-book:not([open]) > .wr-cover .wr-when-closed { display: inline; }
+.wr-shell .wr-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 47px;
+  margin: 0 24px;
+  border-top: 1px solid var(--wr-line);
+  border-bottom: 1px solid var(--wr-line);
+}
+.wr-shell .wr-directory { display: flex; align-items: center; gap: 9px; font-size: 11px; color: var(--wr-muted); letter-spacing: 1px; }
+.wr-shell .wr-directory::before { content: ""; width: 5px; height: 5px; border: 1px solid var(--wr-accent); transform: rotate(45deg); }
+.wr-shell .wr-search { display: flex; flex: 1; min-width: 0; align-items: center; gap: 9px; color: var(--wr-muted); }
+.wr-shell .wr-search svg { width: 15px; height: 15px; }
+.wr-shell .wr-search input { width: 100%; min-width: 0; padding: 10px 2px; border: 0; border-radius: 0; outline: 0; background: transparent; color: var(--wr-heading); font-size: 12px; }
+.wr-shell .wr-search input::placeholder { color: var(--wr-muted); opacity: 1; }
+.wr-shell .wr-search:focus-within { color: var(--wr-accent); box-shadow: 0 1px var(--wr-accent); }
+.wr-shell .wr-expand { flex: none; padding: 7px 9px; margin-right: -9px; border: 0; border-radius: 5px; background: transparent; color: var(--wr-accent); cursor: pointer; font-size: 11px; white-space: nowrap; }
+.wr-shell .wr-expand:hover { background: rgba(210,185,132,.08); }
+.wr-shell .wr-expand:disabled { opacity: .45; cursor: default; }
+.wr-shell .wr-list {
+  max-height: var(--wr-list-height);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  scrollbar-width: thin;
+  scrollbar-color: #5b6756 transparent;
+  padding: 0 24px;
+  -webkit-overflow-scrolling: touch;
+}
+.wr-shell .wr-list::-webkit-scrollbar { width: 4px; }
+.wr-shell .wr-list::-webkit-scrollbar-thumb { border-radius: 4px; background: #5b6756; }
+.wr-shell .wr-list::-webkit-scrollbar-track { background: transparent; }
+.wr-shell .wr-entry { border-bottom: 1px solid rgba(208,185,135,.11); }
+.wr-shell .wr-entry:last-of-type { border-bottom: 0; }
+.wr-shell .wr-entry > summary { display: grid; grid-template-columns: 32px minmax(0,1fr) 14px; column-gap: 12px; align-items: start; padding: 15px 0; }
+.wr-shell .wr-index { color: #af9d76; font: italic 19px/26px Georgia, "Times New Roman", serif; font-variant-numeric: tabular-nums; }
+.wr-shell .wr-entry-main { min-width: 0; }
+.wr-shell .wr-title { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; color: var(--wr-heading); font-family: var(--wr-serif); font-size: 16px; font-weight: 600; line-height: 26px; letter-spacing: .5px; overflow-wrap: anywhere; }
+.wr-shell .wr-preview { display: block; overflow: hidden; margin-top: 3px; color: var(--wr-muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.wr-shell .wr-entry-arrow { width: 14px; height: 14px; margin-top: 6px; color: var(--wr-muted); transition: transform .2s ease; }
+.wr-shell .wr-entry > summary:hover .wr-title { color: var(--wr-accent); }
+.wr-shell .wr-entry[open] .wr-entry-arrow { transform: rotate(180deg); color: var(--wr-accent); }
+.wr-shell .wr-entry[open] .wr-title { -webkit-line-clamp: unset; overflow: visible; color: var(--wr-accent); }
+.wr-shell .wr-entry[open] .wr-preview { display: none; }
+.wr-shell .wr-entry[open] > summary { padding-bottom: 9px; }
+.wr-shell .wr-desc { margin: 0 22px 17px 44px; padding: 2px 0 2px 14px; border-left: 1px solid rgba(210,185,132,.36); color: var(--wr-text); font-size: 13px; line-height: 1.9; white-space: pre-wrap; overflow-wrap: anywhere; }
+.wr-shell .wr-footer { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 0 24px; padding: 12px 0 13px; border-top: 1px solid var(--wr-line); color: var(--wr-muted); font-size: 10px; letter-spacing: .5px; }
+.wr-shell .wr-footer-note { display: flex; align-items: center; gap: 7px; }
+.wr-shell .wr-dot { width: 4px; height: 4px; border-radius: 50%; background: #8fad91; box-shadow: 0 0 7px rgba(143,173,145,.16); }
+.wr-shell .wr-results { text-align: right; }
+.wr-shell .wr-empty { display: flex; min-height: 172px; flex-direction: column; align-items: center; justify-content: center; gap: 9px; padding: 24px 8px; text-align: center; }
+.wr-shell .wr-empty svg { width: 49px; height: 49px; color: var(--wr-accent); margin-bottom: 4px; }
+.wr-shell .wr-empty-title { margin: 0; font: 19px/1.5 var(--wr-serif); color: var(--wr-heading); letter-spacing: 2px; }
+.wr-shell .wr-empty-text { margin: 0; font-size: 12px; color: var(--wr-muted); }
+.wr-shell .wr-notice { padding: 12px 0; color: #dcc49a; font-size: 12px; }
+.wr-shell .wr-original { margin: 8px 0 16px; font-size: 12px; }
+.wr-shell .wr-original > summary { padding: 8px 0; color: var(--wr-accent); }
+.wr-shell .wr-original pre { margin: 0; padding: 12px; border: 1px solid var(--wr-line); border-radius: 6px; background: rgba(0,0,0,.15); color: var(--wr-text); font: 12px/1.8 "Consolas", "Microsoft YaHei", monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+@container (max-width: 420px) {
+  .wr-shell .wr-cover { min-height: 82px; padding: 16px; gap: 11px; }
+  .wr-shell .wr-emblem { width: 35px; height: 35px; }
+  .wr-shell .wr-name { font-size: 22px; letter-spacing: 3px; }
+  .wr-shell .wr-eyebrow { font-size: 9px; letter-spacing: 1px; }
+  .wr-shell .wr-cover-side { gap: 12px; }
+  .wr-shell .wr-count { font-size: 26px; }
+  .wr-shell .wr-fold > span { display: none !important; }
+  .wr-shell .wr-toolbar, .wr-shell .wr-footer { margin-right: 16px; margin-left: 16px; }
+  .wr-shell .wr-list { max-height: 264px; padding-right: 16px; padding-left: 16px; }
+  .wr-shell .wr-entry > summary { grid-template-columns: 27px minmax(0,1fr) 14px; column-gap: 8px; padding-top: 13px; padding-bottom: 13px; }
+  .wr-shell .wr-desc { margin-left: 35px; margin-right: 0; padding-left: 11px; }
+  .wr-shell .wr-title { font-size: 15px; }
+  .wr-shell .wr-footer { font-size: 9px; gap: 6px; letter-spacing: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .wr-shell .wr-chevron, .wr-shell .wr-entry-arrow { transition: none; }
+}
+</style>
+</head>
+<body style="margin:0;background:transparent;">
+<section class="wr-shell" aria-label="世界法则状态栏">
+
+  <details class="wr-book" open>
+    <summary class="wr-cover" title="展开或收起世界法则">
+      <svg class="wr-emblem" viewBox="0 0 56 56" fill="none" aria-hidden="true">
+        <circle cx="28" cy="28" r="24" stroke="currentColor" opacity=".35"/>
+        <circle cx="28" cy="28" r="19" stroke="currentColor" opacity=".22"/>
+        <path d="M28 7v7M28 42v7M7 28h7M42 28h7" stroke="currentColor"/>
+        <path d="M28 13l4.2 10.8L43 28l-10.8 4.2L28 43l-4.2-10.8L13 28l10.8-4.2L28 13Z" stroke="currentColor"/>
+        <path d="m28 23 5 5-5 5-5-5 5-5Z" fill="currentColor"/>
+        <path d="m11 11 3 3m28 28 3 3M11 45l3-3m28-28 3-3" stroke="currentColor" opacity=".6"/>
+      </svg>
+      <span class="wr-heading"><span class="wr-eyebrow">世界调制 · 当前记录</span><span class="wr-name">世界法则</span></span>
+      <span class="wr-cover-side">
+        <span class="wr-tally"><span class="wr-count">—</span><span class="wr-count-label">条生效</span></span>
+        <span class="wr-fold"><span class="wr-when-open">收起</span><span class="wr-when-closed">展开</span><svg class="wr-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+      </span>
+    </summary>
+    <div class="wr-toolbar" hidden>
+      <span class="wr-directory">法则目录</span>
+      <label class="wr-search" hidden>
+        <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5" stroke="currentColor" stroke-width="1.3"/><path d="m13 13 4 4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+        <input type="search" placeholder="检索名称、内容或编号" aria-label="搜索世界法则" autocomplete="off" spellcheck="false">
+      </label>
+      <button type="button" class="wr-expand">展开详情</button>
+    </div>
+    <div class="wr-list" role="region" aria-label="法则目录，可在此区域滚动" tabindex="0">
+      <div class="wr-empty"><p class="wr-empty-text">正在整理世界法则…</p><noscript>当前环境未启用脚本，无法呈现交互状态栏。</noscript></div>
+    </div>
+    <div class="wr-footer"><span class="wr-footer-note"><span class="wr-dot" aria-hidden="true"></span><span class="wr-note">一纸法则，万象依循</span></span><span class="wr-results" role="status" aria-live="polite"></span></div>
+  </details>
+
+</section>
+</body>
+</html>

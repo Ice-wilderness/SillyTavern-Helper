@@ -1,0 +1,5 @@
+{
+  "extends": "../../../tsconfig.json",
+  "compilerOptions": { "noEmit": true, "skipLibCheck": true, "types": ["jquery"] },
+  "include": ["./**/*.ts", "../../../@types/function/chat_message.d.ts", "../../../@types/iframe/util.d.ts"]
+}

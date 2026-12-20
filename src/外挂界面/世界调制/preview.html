@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>世界调制 · 酒馆界面预览</title>
+<style>
+  *{box-sizing:border-box}body{margin:0;background:#e9e7df;color:#20372d;font:14px/1.8 "Microsoft YaHei",sans-serif}main{max-width:860px;margin:30px auto;padding:0 20px}h1{font:600 30px/1.5 "SimSun",serif;letter-spacing:3px;margin:0}header p{color:#59685f;margin:6px 0 18px}nav{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:18px}button{font:inherit;cursor:pointer;border:1px solid #bcc7bb;border-radius:6px;padding:6px 12px;background:#f6f6ef;color:#294032}button[aria-pressed=true]{background:#233e32;color:#eee6d6}iframe{display:block;width:100%;border:0;background:transparent;min-height:30px}section{margin:18px 0}label{display:block;margin:10px 0}textarea{width:100%;min-height:170px;border:1px solid #a9b8ac;border-radius:6px;padding:12px;font:12px/1.7 monospace;background:#f9faf6;color:#253e30}.notice{font-size:12px;color:#627265}.frame-wrap{max-width:760px;margin:auto}details>summary{cursor:pointer}
+</style></head>
+<body><main><header><h1>世界调制 · 深墨典籍</h1><p>操作回执与完整法则目录。展开只影响阅读，规则全文保留在消息中。</p></header>
+<nav aria-label="预览场景"><button data-scene="small" aria-pressed="true">3 条规则</button><button data-scene="query">临时查询</button><button data-scene="many">200 条规则</button><button data-scene="empty">空状态</button><button data-scene="damaged">缺失检测</button><button data-scene="special">特殊字符</button><button data-scene="multi">多个楼层</button><button id="narrow">切换窄屏</button></nav>
+<div id="frames" class="frame-wrap"></div>
+<section><details><summary>编辑模拟消息原文</summary><label for="source">当前楼层消息</label><textarea id="source"></textarea><button id="apply">应用预览消息</button><p class="notice">预览提供酒馆接口的测试适配器，不连接真实聊天。每次应用会创建新的消息 iframe，模拟编辑或切换消息页后的重新渲染。</p></details></section>
+<p class="notice" id="metrics"></p>
+</main><script>
+/* PREVIEW_ASSETS */
+const rule = (n, title, desc) => `<编号>${n}</编号>\n<规则>${title}</规则>\n<详细内容>${desc}</详细内容>`;
+const wrapped = rules => `<当前世界法则>\n${rules.length ? rules.join('\n') : '✨ 世界纯净如初，暂无法则加持 ✨'}\n</当前世界法则>`;
+const receipt = '<世界调制记录>\n<目标>1 · 贝壳货币体系</目标>\n<指令>增加规则：全世界以贝壳为唯一货币</指令>\n<范围>全世界经济交易</范围>\n<状态>调制完成</状态>\n<概览>珍珠贝与扇贝按1:10兑换。</概览>\n</世界调制记录>';
+const examples = [rule(1,'贝壳货币体系','全世界经济交易使用贝壳作为唯一货币；珍珠贝与扇贝的兑换比例为1:10。'),rule(2,'日照延长','城市地区的日照时间延长3小时；冬至当日维持原日照时长。'),rule(3,'图书馆延时开放','城北图书馆在每个周五延长开放3小时；闭馆检修日除外；此规则持续到本月结束。')];
+const scenes = {
+  small: receipt+'\n'+wrapped(examples),
+  query: '<Interleaving><thinking>输出<世界调制记录>，在文末附带<当前世界法则>。</thinking>\n<世界调制记录>\n<目标>蟾蜍莱福</目标>\n<指令>【显示蟾蜍当前的位置】</指令>\n<范围>莱福此刻的位置</范围>\n<状态>查询完成</状态>\n<概览>莱福现在藏在前方第三节车厢的行李箱旁。</概览>\n</世界调制记录>\n'+wrapped([])+'\n</Interleaving><UpdateVariable><Analysis>其他角色卡变量记录</Analysis></UpdateVariable>',
+  many: wrapped(Array.from({length:200},(_,i)=>rule(i+1,`图书馆守则 ${i+1}`,`仅城北第${i+1}阅览室适用；每周五延长开放3小时；闭馆检修日除外；持续到本月结束。\n${'完整条件：不得缩写、遗漏例外或扩大适用范围。'.repeat(i===199?50:3)}`))),
+  empty: wrapped([]),
+  damaged: wrapped([examples[0], rule(3,'图书馆延时开放','周五延长3小时。')]),
+  special: wrapped([rule(1,'字符原样呈现','文字：&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt;\n条件 a &lt; 3 &amp;&amp; b &gt; 1。\n金额$1、$&、反引号`与模板${value}均保留。')]),
+  multi: wrapped(examples),
+};
+let currentScene='small';
+function addFrame(template, message, index) {
+  const frame = document.createElement('iframe'); frame.title=index===0&&template===templates[1]?'世界调制回执':'世界法则目录 '+index;
+  frame.id='preview-frame-'+index;
+  const safe = value => JSON.stringify(value).replace(/</g,'\\u003c');
+  const adapter = '<script>'+jquery+'<\/script><script>const mockMessage='+safe(message)+'; function getCurrentMessageId(){return '+index+';} function getChatMessages(id){if(id!=='+index+')throw Error("楼层读取错误");return [{message:mockMessage}];} $(function(){new ResizeObserver(function(){parent.postMessage({type:"world-preview-height",id:'+index+',height:document.body.scrollHeight},"*")}).observe(document.body)});<\/script>';
+  frame.srcdoc=template.replace('<head>',()=>'<head>'+adapter); document.querySelector('#frames').append(frame);
+}
+function render(message, multi=false) {
+  document.querySelector('#frames').replaceChildren();document.querySelector('#source').value=message;
+  let index=0;
+  if(message.includes('<世界调制记录>')) addFrame(templates[1],message,index++);
+  addFrame(templates[0],message,index++);
+  if(multi) addFrame(templates[0],wrapped([rule(1,'第二楼层专属','此条只出现在第二个楼层，不能读取其他楼层的法则。')]),index);
+}
+document.querySelectorAll('[data-scene]').forEach(button=>button.addEventListener('click',()=>{currentScene=button.dataset.scene; document.querySelectorAll('[data-scene]').forEach(b=>b.setAttribute('aria-pressed',String(b===button)));render(scenes[currentScene],currentScene==='multi');}));
+document.querySelector('#narrow').addEventListener('click',()=>{const frames=document.querySelector('#frames');frames.style.maxWidth=frames.style.maxWidth==='360px'?'760px':'360px';});
+document.querySelector('#apply').addEventListener('click',()=>render(document.querySelector('#source').value));
+window.addEventListener('message',event=>{const data=event.data;if(data?.type!=='world-preview-height')return;const frame=document.querySelector('#preview-frame-'+data.id);if(!frame||event.source!==frame.contentWindow)return;frame.style.height=Math.ceil(data.height)+'px';document.querySelector('#metrics').textContent=Array.from(document.querySelectorAll('iframe')).map(f=>f.title+'：'+f.style.height).join(' · ');});
+render(scenes.small);
+</script></body></html>

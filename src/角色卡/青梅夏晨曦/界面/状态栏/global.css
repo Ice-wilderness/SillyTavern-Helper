@@ -1,0 +1,18 @@
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+:root {
+  --c-primary: #2f6f7e;
+  --c-accent: #e8a87c;
+  --c-danger: #c45c5c;
+  --c-surface: #f7f3ee;
+  --c-surface-2: #efe8df;
+  --c-text: #2b2a28;
+  --c-text-muted: #6f6a63;
+  --c-border: #d9cfc3;
+  --c-ok: #5a9a7a;
+  --font-ui: 'Segoe UI', 'Microsoft YaHei', sans-serif;
+}

@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "世界": {
+      "type": "object",
+      "properties": {
+        "当前时间": {
+          "default": "2023/07/03-14:00",
+          "type": "string"
+        },
+        "当前地点": {
+          "default": "县城街道",
+          "type": "string"
+        },
+        "剩余停留天数": {
+          "default": 14,
+          "type": "number"
+        },
+        "南向北视角开关": {
+          "default": false,
+          "type": "boolean"
+        }
+      }
+    },
+    "夏晨曦": {
+      "type": "object",
+      "properties": {
+        "催眠程度": {
+          "default": 0,
+          "type": "number"
+        },
+        "历史最高催眠程度": {
+          "default": 0,
+          "type": "number"
+        },
+        "佩戴氧气面罩": {
+          "default": false,
+          "type": "boolean"
+        },
+        "贴有维持贴": {
+          "default": false,
+          "type": "boolean"
+        },
+        "本会话起始程度": {
+          "default": 0,
+          "type": "number"
+        },
+        "累计按摩次数": {
+          "default": 0,
+          "type": "number"
+        },
+        "当前服装": {
+          "default": {
+            "上身": "浅色连衣裙",
+            "下身": "浅色连衣裙"
+          },
+          "type": "object",
+          "properties": {
+            "上身": {
+              "default": "浅色连衣裙",
+              "type": "string"
+            },
+            "下身": {
+              "default": "浅色连衣裙",
+              "type": "string"
+            }
+          }
+        },
+        "身体状态": {
+          "default": {
+            "嘴巴": "正常",
+            "胸部": "被贴身内衣包裹",
+            "小穴": "未经人事"
+          },
+          "type": "object",
+          "properties": {
+            "嘴巴": {
+              "default": "正常",
+              "type": "string"
+            },
+            "胸部": {
+              "default": "被贴身内衣包裹",
+              "type": "string"
+            },
+            "小穴": {
+              "default": "未经人事",
+              "type": "string"
+            }
+          }
+        },
+        "催眠暗示": {
+          "default": {},
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "内容": {
+                "default": "",
+                "type": "string"
+              },
+              "写入程度": {
+                "default": 0,
+                "type": "number"
+              }
+            }
+          }
+        }
+      }
+    },
+    "南向北": {
+      "type": "object",
+      "properties": {
+        "在场": {
+          "default": true,
+          "type": "boolean"
+        },
+        "当前位置": {
+          "default": "县城街道",
+          "type": "string"
+        },
+        "催眠暗示": {
+          "default": {},
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "内容": {
+                "default": "",
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "required": [
+    "世界",
+    "夏晨曦",
+    "南向北"
+  ]
+}
