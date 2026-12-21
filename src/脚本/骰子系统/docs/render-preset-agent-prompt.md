@@ -25,7 +25,7 @@
 
 | 字段 | 要求 |
 | --- | --- |
-| `stripBracketContent` | 布尔值。为 true 时，显示名会移除 `()`、`（）`、`[]`、`【】` 及其中内容。 |
+| `stripBracketContent` | 布尔值。默认 `false`（完整显示含括号的列名）；设为 `true` 时，显示名会移除 `()`、`（）`、`[]`、`【】` 及其中内容（若同表存在去括号后重名的列或去括号后为空，会自动保留原列名）。 |
 | `aliases` | 对象。左边是真实列名或清理括号后的列名，右边是显示名。 |
 
 ### invalidValues
@@ -113,7 +113,7 @@
 {
   // columnDisplay 只改显示名，不改真实表头、锁定 key、搜索或写入。
   "columnDisplay": {
-    "stripBracketContent": true,
+    "stripBracketContent": false,
     "aliases": {
       "一句话介绍": "介绍",
       "外貌特征": "外貌"

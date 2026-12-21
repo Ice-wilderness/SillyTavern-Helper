@@ -1,4 +1,7 @@
 // @ts-nocheck
+import { createScriptUpdaterController, formatUpdateTime } from '@util/script-updater';
+import { resolveColumnDisplayName } from './column-display';
+import { DICE_UPDATE_CONFIG, DICE_VERSION, DICE_VERSION_MARKER } from './version';
 import { ELEMENT_EMOJI_MAP, LOCATION_EMOJI_MAP, RELATION_ICON_MAP } from './emoji-maps';
 import { MAIN_STYLES } from './styles';
 import { setDatabaseToastMute } from './database-toast-mute';
@@ -2511,7 +2514,8 @@ $(async () => {
     offSceneNpcWeight: 5,
   };
   const PRESET_FORMAT_VERSION = '1.8.4'; // 预设格式版本号（全局共享，用于数据验证规则、管理属性规则等）
-  const SCRIPT_VERSION = 'v6.32'; // 脚本版本号
+  const SCRIPT_VERSION = `v${DICE_VERSION}`; // 脚本版本号
+  const SCRIPT_VERSION_MARKER = DICE_VERSION_MARKER; // 内嵌版本标记（供在线更新包完整性校验）
 
   // 比较版本号（简单比较，假设版本号格式为 "x.y.z"）
   const compareVersion = (v1, v2) => {
@@ -3765,7 +3769,7 @@ $(async () => {
 
   const DEFAULT_RENDER_PRESET_RULES: RenderPresetRules = {
     columnDisplay: {
-      stripBracketContent: true,
+      stripBracketContent: false,
       aliases: {
         一句话介绍: '介绍',
         外貌特征: '外貌',
@@ -3936,11 +3940,11 @@ $(async () => {
   // 这里可以直接填写 rules 对象；导入完整预设文件时也支持 format / name / description / rules 包装。
 
   // columnDisplay：控制列名显示。
-  // 例：真实列名是“一句话介绍（给 AI 看）”，显示时会先去掉括号内容，再按 aliases 改成“介绍”。
+  // 默认完整保留列名中的括号（如“对主角的了解(已知)”“对主角的了解(未知)”），避免区分信息被截断。
   "columnDisplay": {
-    // true：移除列名里 ()、（） 、[]、【】 及其中内容。
+    // false（默认）：完整显示真实列名；true：移除列名里 ()、（）、[]、【】 及其中内容（若同表去括号后重名或为空则自动保留原列名）。
     // 只影响显示名，不影响表头、锁定 key、搜索和写入。
-    "stripBracketContent": true,
+    "stripBracketContent": false,
 
     // aliases：列名显示别名。左边是真实列名或清理括号后的列名，右边是你想显示给用户看的名字。
     // 例：“外貌特征”显示为“外貌”；真实表头仍然叫“外貌特征”。
@@ -4221,15 +4225,9 @@ $(async () => {
         }
       },
 
-      getColumnDisplayName(headerName: string): string {
+      getColumnDisplayName(headerName: string, siblingHeaders?: readonly string[]): string {
         const preset = this.getActivePreset();
-        const rawHeader = String(headerName || '').trim();
-        const stripped = preset.rules.columnDisplay.stripBracketContent
-          ? rawHeader.replace(/[\(（\[【][^)）\]】]*[\)）\]】]/g, '').trim()
-          : rawHeader;
-        return (
-          preset.rules.columnDisplay.aliases[stripped] || preset.rules.columnDisplay.aliases[rawHeader] || stripped
-        );
+        return resolveColumnDisplayName(headerName, preset.rules.columnDisplay, siblingHeaders);
       },
 
       isInvalidValue(value: string): boolean {
@@ -20554,6 +20552,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     muteDatabaseToasts: false,
     dialogueIndentEnabled: false,
     dialogueIndentStrategy: 'conservative',
+    autoCheckScriptUpdate: true,
   };
 
   const COLLAPSE_STYLES = ['bar', 'pill', 'floating'] as const;
@@ -23410,6 +23409,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
 
   interface RenderDataCardCellOptions {
     rawHeaderName: string;
+    siblingHeaders?: readonly string[];
     cell: unknown;
     isFieldLocked?: boolean;
     diceIconFontSize?: string;
@@ -23477,7 +23477,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
   const renderDataCardCellContent = (options: RenderDataCardCellOptions): RenderDataCardCellResult => {
     const preset = RenderPresetManager.getActivePreset();
     const rawHeaderName = String(options.rawHeaderName || '');
-    const headerName = RenderPresetManager.getColumnDisplayName(rawHeaderName || '属性');
+    const headerName = RenderPresetManager.getColumnDisplayName(rawHeaderName || '属性', options.siblingHeaders);
     const rawStrOriginal = String(options.cell ?? '').trim();
     const rawStr = replaceUserPlaceholders(rawStrOriginal);
     const isFieldLocked = options.isFieldLocked === true;
@@ -36776,6 +36776,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     delete nextConfig[LEGACY_DB_THEME_SYNC_CONFIG_KEY];
     nextConfig.dialogueIndentEnabled = nextConfig.dialogueIndentEnabled === true;
     nextConfig.collapseStyle = normalizeCollapseStyle(nextConfig.collapseStyle);
+    nextConfig.autoCheckScriptUpdate = nextConfig.autoCheckScriptUpdate !== false;
     return nextConfig;
   };
 
@@ -50451,6 +50452,18 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
   const AcuDiceAPI = {
     /** API 版本号 */
     version: '1.3.0',
+    /** 脚本版本号 */
+    scriptVersion: SCRIPT_VERSION,
+    /** 内嵌版本标识（供在线更新包校验） */
+    versionMarker: SCRIPT_VERSION_MARKER,
+    /** 检查脚本在线更新 */
+    checkForScriptUpdates(options?: { manual?: boolean; silent?: boolean }) {
+      return scriptUpdater.checkForUpdates(options);
+    },
+    /** 执行免口令一键原地无损更新 */
+    applyOneClickScriptUpdate() {
+      return scriptUpdater.applyOneClickUpdate();
+    },
 
     /**
      * 骰子投掷（同步）
@@ -52738,6 +52751,270 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     });
   };
 
+  // ========================================
+  // 脚本在线自动更新控制器（接入公共 @util/script-updater）
+  // ========================================
+  const resolveUpdaterToastr = () => {
+    try {
+      const hostWin = getTavernHostWindow() as Window & { toastr?: typeof toastr };
+      if (hostWin?.toastr) return hostWin.toastr;
+    } catch {
+      // 忽略跨上下文访问异常
+    }
+    return window.toastr || null;
+  };
+
+  let syncScriptUpdateUI: () => void = () => {};
+  let openSettingsAtUpdateSection: () => void = () => {};
+
+  const scriptUpdater = createScriptUpdaterController(DICE_UPDATE_CONFIG, {
+    storage: diceStorage as unknown as Storage,
+    isAutoCheckEnabled: () => getConfig().autoCheckScriptUpdate !== false,
+    onOpenUpdatePanel: () => {
+      openSettingsAtUpdateSection();
+    },
+    onStateChange: () => {
+      syncScriptUpdateUI();
+    },
+    toastAnnouncementOnManual: false,
+    notify: (level, message, title) => {
+      const t = resolveUpdaterToastr();
+      if (t && typeof t[level] === 'function') {
+        try {
+          t[level](message, title || '骰子系统 · 版本更新');
+          return;
+        } catch {
+          // 忽略通知异常
+        }
+      }
+      console.info(`[DICE][更新][${level}] ${message}`);
+    },
+    notifyClickable: (level, message, title, onClick) => {
+      const t = resolveUpdaterToastr();
+      if (t && typeof t[level] === 'function') {
+        try {
+          t[level](escapeHtml(message), escapeHtml(title), {
+            escapeHtml: false,
+            closeButton: true,
+            timeOut: level === 'warning' ? 12000 : 8000,
+            extendedTimeOut: 4000,
+            onclick: onClick,
+          });
+          return;
+        } catch {
+          try {
+            t[level](message, title);
+            return;
+          } catch {
+            // 忽略通知异常
+          }
+        }
+      }
+      console.info(`[DICE][更新][${level}] ${title}: ${message}`);
+    },
+    messages: {
+      logPrefix: '[DICE][更新]',
+      toastTitle: '骰子系统 · 版本更新',
+      announcementToastTitle: '骰子系统 · 更新公告',
+      checkingBannerText: '正在从 GitHub / jsDelivr 检查最新版本与公告…',
+      validatingText: (source, latest) => `已从 ${source} 获取 v${latest} 更新包，正在校验体积、SHA-256 与防降级…`,
+      inplaceSuccessText: version =>
+        `已无损升级到 v${version}！酒馆助手将自动重载（若几秒后版本号未刷新，请手动刷新页面）`,
+      downloadFallbackText: (version, reason) =>
+        `校验通过，但${reason}：已为您导出 v${version} 脚本文件，在酒馆助手中覆盖导入即可（本地预设、配置与存档不会丢失）`,
+      applyErrorPrefix: '更新失败：',
+    },
+  });
+
+  const getSettingsButtonUpdateDotHtml = (): string => {
+    const updState = scriptUpdater.getState();
+    const badge = updState.badgeLevel;
+    const classes = ['acu-btn-upd-dot'];
+    if (badge > 0) classes.push('show');
+    if (badge === 2) classes.push('urgent');
+    return `<span class="${classes.join(' ')}" aria-hidden="true"></span>`;
+  };
+
+  const getSettingsButtonTitle = (baseTitle: string): string => {
+    const updState = scriptUpdater.getState();
+    const m = updState.info.manifest;
+    if (updState.badgeLevel > 0 && m) {
+      return `${baseTitle}（发现新版本 v${m.latest}）`;
+    }
+    return baseTitle;
+  };
+
+  syncScriptUpdateUI = () => {
+    const { $ } = getCore();
+    if (!$) return;
+    const updState = scriptUpdater.getState();
+    const info = updState.info;
+    const badge = updState.badgeLevel;
+    const m = info.manifest;
+
+    // 1. 同步底部导航栏设置按钮的更新小红点
+    const settingsBtns = collectHostAndLocalNodes<HTMLElement>('#acu-btn-settings');
+    const nextTitle = getSettingsButtonTitle('全能设置');
+    settingsBtns.forEach(btnEl => {
+      btnEl.title = nextTitle;
+      btnEl.setAttribute('aria-label', nextTitle);
+      let dotEl = btnEl.querySelector('.acu-btn-upd-dot') as HTMLElement | null;
+      if (!dotEl) {
+        dotEl = btnEl.ownerDocument.createElement('span');
+        dotEl.setAttribute('aria-hidden', 'true');
+        btnEl.appendChild(dotEl);
+      }
+      dotEl.className = `acu-btn-upd-dot${badge > 0 ? ' show' : ''}${badge === 2 ? ' urgent' : ''}`;
+    });
+
+    // 2. 同步已打开的设置弹窗中的更新状态
+    const $dialog = $('.acu-settings-dialog').first();
+    if (!$dialog.length) return;
+
+    const $chip = $dialog.find('#acu-script-upd-chip');
+    if ($chip.length) {
+      if (badge > 0 && m) {
+        $chip
+          .toggleClass('urgent', badge === 2)
+          .text(badge === 2 ? `⚠ 需更新 v${m.latest}` : `⬆ 新版 v${m.latest}`)
+          .attr('title', `发现新版本 v${m.latest}（当前 ${SCRIPT_VERSION}），点击查看并一键更新`)
+          .prop('hidden', false);
+      } else {
+        $chip.prop('hidden', true);
+      }
+    }
+
+    const $groupDot = $dialog.find('#acu-settings-upd-group-dot');
+    if ($groupDot.length) {
+      $groupDot.toggleClass('show', badge > 0).toggleClass('urgent', badge === 2);
+    }
+
+    const $inline = $dialog.find('#acu-script-upd-inline');
+    if ($inline.length) {
+      if (updState.manualBanner && updState.manualBanner.text) {
+        $inline
+          .attr('class', `acu-upd-inline show ${updState.manualBanner.kind || 'info'}`)
+          .prop('hidden', false);
+        $inline.find('#acu-script-upd-inline-txt').text(updState.manualBanner.text);
+        $inline.find('#acu-script-upd-inline-go').prop('hidden', !updState.manualBanner.showAction);
+      } else {
+        $inline.attr('class', 'acu-upd-inline').prop('hidden', true);
+      }
+    }
+
+    const $checkBtn = $dialog.find('#acu-script-upd-check-btn');
+    if ($checkBtn.length) {
+      $checkBtn.prop('disabled', updState.checking || updState.applying);
+      $checkBtn.html(
+        updState.checking
+          ? '<i class="fa-solid fa-spinner fa-spin"></i> 检查中…'
+          : '<i class="fa-solid fa-arrows-rotate"></i> 立即检查',
+      );
+    }
+
+    const $summary = $dialog.find('#acu-script-upd-summary');
+    if ($summary.length) {
+      const parts = [`当前版本 ${SCRIPT_VERSION}`];
+      const lastOk = formatUpdateTime(info.store.okAt || info.store.checkedAt);
+      if (lastOk) parts.push(`上次检查：${lastOk}`);
+      if (info.store.source) parts.push(`来源：${info.store.source}`);
+      if (info.hasNewer && m) parts.push(`线上最新：v${m.latest}`);
+      else if (m) parts.push('已是最新版本');
+      else if (info.store.error) parts.push(`上次检查异常：${info.store.error.slice(0, 80)}`);
+      parts.push('自动检查绝不静默覆写，更新完整保留本地预设、配置、检定历史与商城存档');
+      $summary.text(parts.join(' · '));
+    }
+
+    const $card = $dialog.find('#acu-script-upd-card');
+    if ($card.length) {
+      const showCard = Boolean((info.hasNewer && m) || info.announcement);
+      $card.prop('hidden', !showCard).toggleClass('urgent', Boolean(info.urgent));
+      if (showCard) {
+        $card
+          .find('#acu-script-upd-card-title')
+          .text(
+            info.hasNewer && m
+              ? info.urgent
+                ? `⚠️ 安全基线更新：v${m.latest}`
+                : `✨ 发现新版本：v${m.latest}`
+              : '📢 版本公告',
+          );
+        $card
+          .find('#acu-script-upd-card-sub')
+          .text(
+            info.hasNewer && m
+              ? `当前 ${SCRIPT_VERSION} → 最新 v${m.latest}${info.ignored ? '（已忽略，仍可一键更新）' : ''}${m.package ? ` · 包体 ${(m.package.size / 1024).toFixed(0)} KB · SHA-256 校验` : ''}`
+              : `当前脚本 ${SCRIPT_VERSION}`,
+          );
+
+        const $annWrap = $card.find('#acu-script-upd-ann-wrap');
+        $annWrap.prop('hidden', !info.announcement);
+        $card.find('#acu-script-upd-ann').text(info.announcement || '');
+
+        const hasNotes = Boolean(info.hasNewer && m && Array.isArray(m.notes) && m.notes.length > 0);
+        $card.find('#acu-script-upd-notes-wrap').prop('hidden', !hasNotes);
+        $card
+          .find('#acu-script-upd-notes')
+          .html(hasNotes && m ? m.notes.map(note => `<li>${escapeHtml(note)}</li>`).join('') : '');
+
+        $card.find('#acu-script-upd-actions').prop('hidden', !info.hasNewer);
+        const $applyBtn = $card.find('#acu-script-upd-apply-btn');
+        if ($applyBtn.length && m) {
+          $applyBtn.prop('disabled', updState.applying);
+          $applyBtn.html(
+            updState.applying
+              ? '<i class="fa-solid fa-spinner fa-spin"></i> 正在下载并无损更新…'
+              : `<i class="fa-solid fa-cloud-arrow-down"></i> 一键更新至 v${escapeHtml(m.latest)}`,
+          );
+        }
+        $card.find('#acu-script-upd-link').attr('href', (m && m.url) || DICE_UPDATE_CONFIG.releasePageUrl);
+        $card
+          .find('#acu-script-upd-ignore-btn')
+          .prop('hidden', !(info.hasNewer && !info.urgent && !info.ignored))
+          .prop('disabled', updState.applying);
+      }
+    }
+
+    const $applyStatus = $dialog.find('#acu-script-upd-apply-status');
+    if ($applyStatus.length) {
+      if (updState.applyStatus && updState.applyStatus.text) {
+        $applyStatus
+          .attr('class', `acu-upd-status ${updState.applyStatus.kind || 'info'}`)
+          .text(updState.applyStatus.text)
+          .prop('hidden', false);
+      } else {
+        $applyStatus.prop('hidden', true).text('');
+      }
+    }
+  };
+
+  openSettingsAtUpdateSection = () => {
+    const { $ } = getCore();
+    if (!$) return;
+    if (!$('.acu-settings-dialog').length) {
+      showSettingsModal();
+    }
+    const $dialog = $('.acu-settings-dialog').first();
+    if (!$dialog.length) return;
+    const $group = $dialog.find('.acu-settings-group[data-group="scriptUpdate"]').first();
+    if ($group.length && $group.hasClass('collapsed')) {
+      $group.removeClass('collapsed');
+      $group.find('.acu-group-chevron').removeClass('fa-chevron-right').addClass('fa-chevron-down');
+      $group.find('.acu-settings-group-body').show().css('height', '');
+      const expanded = Store.get('acu_settings_expanded', ['appearance']);
+      if (Array.isArray(expanded) && !expanded.includes('scriptUpdate')) {
+        Store.set('acu_settings_expanded', [...expanded, 'scriptUpdate']);
+      }
+    }
+    syncScriptUpdateUI();
+    setTimeout(() => {
+      const targetEl = $group[0];
+      if (targetEl && typeof targetEl.scrollIntoView === 'function') {
+        targetEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+    }, 60);
+  };
+
   const showSettingsModal = () => {
     const { $ } = getCore();
     $('.acu-edit-overlay').not(':has(.acu-settings-dialog)').remove();
@@ -52877,10 +53154,18 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
                         </span>
                     </div>
                     <div class="acu-header-actions">
+                        <button type="button" class="acu-upd-chip" id="acu-script-upd-chip" hidden></button>
                         <span class="acu-version-badge" title="当前版本 ${SCRIPT_VERSION}">${SCRIPT_VERSION}</span>
-                        <button type="button" class="acu-manual-update-btn" id="acu-manual-update-btn" aria-label="清理缓存并刷新以获取最新版本" title="清理缓存并刷新以获取最新版本"><i class="fa-solid fa-rotate"></i></button>
+                        <button type="button" class="acu-manual-update-btn" id="acu-manual-update-btn" aria-label="清理缓存并刷新页面" title="清理缓存并刷新页面"><i class="fa-solid fa-rotate"></i></button>
                         ${getTutorialButtonHtml('settings', '查看设置页面教程', 'acu-help-btn')}
                         <button type="button" class="acu-close-btn" id="dlg-close-x" aria-label="关闭设置" title="关闭"><i class="fa-solid fa-times"></i></button>
+                    </div>
+                </div>
+                <div class="acu-upd-inline" id="acu-script-upd-inline" hidden>
+                    <span class="acu-upd-inline-text" id="acu-script-upd-inline-txt"></span>
+                    <div class="acu-upd-inline-actions">
+                        <button type="button" class="acu-upd-btn primary sm" id="acu-script-upd-inline-go" hidden>查看更新</button>
+                        <button type="button" class="acu-upd-inline-close" id="acu-script-upd-inline-close" aria-label="关闭提示" title="关闭提示"><i class="fa-solid fa-times"></i></button>
                     </div>
                 </div>
 
@@ -53512,6 +53797,60 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
                             </div>
                         </div>
                     </div>
+
+                    <!-- 版本与在线更新 -->
+                    <div class="acu-settings-group ${isGroupExpanded('scriptUpdate') || scriptUpdater.getState().badgeLevel > 0 ? '' : 'collapsed'}" data-group="scriptUpdate">
+                        <div class="acu-settings-group-title">
+                            <span class="acu-settings-group-title-main">
+                                <i class="fa-solid ${isGroupExpanded('scriptUpdate') || scriptUpdater.getState().badgeLevel > 0 ? 'fa-chevron-down' : 'fa-chevron-right'} acu-group-chevron"></i>
+                                <i class="fa-solid fa-cloud-arrow-down"></i>
+                                <span>版本与在线更新</span>
+                                <span class="acu-upd-group-dot" id="acu-settings-upd-group-dot" aria-hidden="true"></span>
+                            </span>
+                        </div>
+                        <div class="acu-settings-group-body">
+                            <div class="acu-setting-row" id="settings-row-auto-check-update">
+                                <div class="acu-setting-info">
+                                    <span class="acu-setting-label"><i class="fa-solid fa-clock-rotate-left"></i> 自动检查更新</span>
+                                </div>
+                                ${renderSettingSegmented(
+                                  'cfg-auto-check-update',
+                                  '自动检查更新',
+                                  ENABLE_DISABLE_OPTIONS,
+                                  config.autoCheckScriptUpdate !== false ? 'enabled' : 'disabled',
+                                )}
+                            </div>
+                            <div class="acu-setting-row" id="settings-row-check-update-now">
+                                <div class="acu-setting-info">
+                                    <span class="acu-setting-label"><i class="fa-solid fa-code-branch"></i> 在线检查版本</span>
+                                </div>
+                                <button type="button" id="acu-script-upd-check-btn" class="acu-setting-action-btn acu-settings-compact-action">
+                                    <i class="fa-solid fa-arrows-rotate"></i> 立即检查
+                                </button>
+                            </div>
+                            <div class="acu-upd-summary" id="acu-script-upd-summary"></div>
+                            <div class="acu-upd-card" id="acu-script-upd-card" hidden>
+                                <div class="acu-upd-card-head">
+                                    <strong class="acu-upd-card-title" id="acu-script-upd-card-title"></strong>
+                                    <span class="acu-upd-card-sub" id="acu-script-upd-card-sub"></span>
+                                </div>
+                                <div class="acu-upd-block" id="acu-script-upd-ann-wrap" hidden>
+                                    <div class="acu-upd-block-label">📢 更新公告</div>
+                                    <div class="acu-upd-ann-body" id="acu-script-upd-ann"></div>
+                                </div>
+                                <div class="acu-upd-block" id="acu-script-upd-notes-wrap" hidden>
+                                    <div class="acu-upd-block-label">📝 本版更新内容</div>
+                                    <ul class="acu-upd-notes-list" id="acu-script-upd-notes"></ul>
+                                </div>
+                                <div class="acu-upd-card-actions" id="acu-script-upd-actions" hidden>
+                                    <button type="button" class="acu-upd-btn primary" id="acu-script-upd-apply-btn"><i class="fa-solid fa-cloud-arrow-down"></i> 一键更新</button>
+                                    <a class="acu-upd-btn" id="acu-script-upd-link" href="${escapeHtml(DICE_UPDATE_CONFIG.releasePageUrl)}" target="_blank" rel="noopener noreferrer"><i class="fa-solid fa-arrow-up-right-from-square"></i> 前往发布页</a>
+                                    <button type="button" class="acu-upd-btn ghost" id="acu-script-upd-ignore-btn">忽略此版本</button>
+                                </div>
+                            </div>
+                            <div class="acu-upd-status" id="acu-script-upd-apply-status" hidden></div>
+                        </div>
+                    </div>
                 </div>
 
                 </div><!-- 关闭 .acu-settings-body -->
@@ -53800,6 +54139,12 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       }
       if (controlId === 'cfg-db-toast') {
         saveConfig({ muteDatabaseToasts: value === 'disabled' });
+        return;
+      }
+      if (controlId === 'cfg-auto-check-update') {
+        const enabled = value === 'enabled';
+        saveConfig({ autoCheckScriptUpdate: enabled });
+        scriptUpdater.onAutoCheckChanged(enabled, { checkIfEnabled: true });
       }
     });
     // === 导航盘管理：点击切换显示/隐藏 ===
@@ -54690,6 +55035,35 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       e.stopPropagation();
       showManualUpdateDialog();
     });
+
+    // 在线更新事件绑定
+    dialog.on('click', '#acu-script-upd-chip, #acu-script-upd-inline-go', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      openSettingsAtUpdateSection();
+    });
+    dialog.on('click', '#acu-script-upd-inline-close', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      scriptUpdater.clearManualBanner();
+    });
+    dialog.on('click', '#acu-script-upd-check-btn', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      void scriptUpdater.checkForUpdates({ manual: true });
+    });
+    dialog.on('click', '#acu-script-upd-apply-btn', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      void scriptUpdater.applyOneClickUpdate();
+    });
+    dialog.on('click', '#acu-script-upd-ignore-btn', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      scriptUpdater.ignoreCurrentUpdate();
+    });
+
+    syncScriptUpdateUI();
     setupOverlayClose(dialog, 'acu-edit-overlay', closeDialog);
   };
 
@@ -56039,7 +56413,10 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       // 渲染固定功能按钮（order 设为最大值，确保在最后）
       html += `<div class="acu-actions-group" id="acu-active-actions" style="order: 9999;">`;
       ACTION_BUTTONS.forEach(btn => {
-        html += `<button type="button" class="acu-action-btn" id="${btn.id}" title="${btn.title}" aria-label="${btn.title}"><i class="fa-solid ${btn.icon}"></i></button>`;
+        const isSettingsBtn = btn.id === 'acu-btn-settings';
+        const btnTitle = isSettingsBtn ? getSettingsButtonTitle(btn.title) : btn.title;
+        const updateDot = isSettingsBtn ? getSettingsButtonUpdateDotHtml() : '';
+        html += `<button type="button" class="acu-action-btn" id="${btn.id}" title="${escapeHtml(btnTitle)}" aria-label="${escapeHtml(btnTitle)}"><i class="fa-solid ${btn.icon}"></i>${updateDot}</button>`;
       });
       html += `</div>`;
 
@@ -67044,6 +67421,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         .map((h, i) => {
           const renderedCell = renderDataCardCellContent({
             rawHeaderName: h || '属性' + i,
+            siblingHeaders: fav.header,
             cell: fav.rowData[i] ?? '',
           });
           if (!renderedCell.shouldRender) return '';
@@ -67823,6 +68201,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
 
             const renderedCell = renderDataCardCellContent({
               rawHeaderName,
+              siblingHeaders: headers,
               cell,
               isFieldLocked: isThisFieldLocked,
             });
@@ -69772,6 +70151,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
 
           const renderedCell = renderDataCardCellContent({
             rawHeaderName: headers[cIdx] || '属性' + cIdx,
+            siblingHeaders: headers,
             cell,
             isFieldLocked: isThisFieldLocked,
             numericDiceMarginLeft: true,
@@ -71121,6 +71501,8 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     }
     addStyles();
     bindAcuDiceGachaRegexActions();
+    scriptUpdater.startSchedule();
+    syncScriptUpdateUI();
     const initCfg = getConfig();
     setDatabaseToastMute(initCfg.muteDatabaseToasts === true);
     // 2. 保留原有的 SillyTavern 事件监听（使用具名函数防止重复注册）
@@ -71822,6 +72204,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     $(window)
       .off('beforeunload.acu pagehide.acu')
       .on('beforeunload.acu pagehide.acu', () => {
+        scriptUpdater.dispose();
         reviewSnapshotDisposed = true;
         void reviewSnapshotStore.close();
         databaseUpdateSubscription?.dispose();

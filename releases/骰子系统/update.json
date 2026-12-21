@@ -1,0 +1,16 @@
+{
+  "latest": "6.33.0",
+  "minSafe": "",
+  "url": "https://github.com/Ice-wilderness/SillyTavern-Helper/tree/main/releases/%E9%AA%B0%E5%AD%90%E7%B3%BB%E7%BB%9F",
+  "notes": [
+    "接入脚本在线自动更新系统：支持 GitHub / jsDelivr 多源定时检查更新、远程公告展示与免口令一键原地无损更新（体积 + SHA-256 完整性校验）",
+    "修复带括号列名（如「对主角的了解(已知)」「对主角的了解(未知)」）默认被截断无法显示全的问题，并在手动开启去括号模式时自动保护同名冲突列"
+  ],
+  "notice": "",
+  "announcementPath": "",
+  "package": {
+    "path": "releases/骰子系统/骰子系统-酒馆脚本（一键导入版）.json",
+    "size": 2540227,
+    "sha256": "6d90cdf9fd43f8659ca1ef73aed9aa3e7930b5de7079ed1cec28a4d40c5f6524"
+  }
+}

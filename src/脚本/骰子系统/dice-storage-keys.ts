@@ -30,6 +30,7 @@ export const DICE_STORAGE_KEYS = new Set([
   'acu_dice_profile_index_v1',
   'acu_dice_profile_last_applied_v1',
   'acu_dice_profile_skipped_prompts_v1',
+  'acu_dice_update_notice_v1',
   'acu_favorites_panel_active',
   'acu_filter_blacklist_v1',
   'acu_gacha_active_pool_tag_v1',
