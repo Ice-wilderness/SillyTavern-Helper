@@ -1,0 +1,17 @@
+{
+  "latest": "3.2.0",
+  "minSafe": "",
+  "url": "https://github.com/Ice-wilderness/SillyTavern-Helper/tree/main/releases/%E5%90%8C%E4%BA%BA%E5%9B%BE%E9%89%B4",
+  "notes": [
+    "新增脚本内自动检查更新与免口令一键原地无损更新（GitHub Raw/API + jsDelivr 多源自动切换与 SHA-256 完整性校验）",
+    "优化排除与筛选性能：毫秒级乐观界面刷新 + 550ms 合并后台写书 + 智绘姬白名单脏检查跳过无谓配置序列化",
+    "支持按角色卡独立保存限定扫描作品与排除名单、绿灯角色按作品分组展示、点击角色展开所属作品与中文外貌特征，并全面升级高对比度防污染主题"
+  ],
+  "notice": "",
+  "announcementPath": "",
+  "package": {
+    "path": "releases/同人图鉴/同人图鉴-酒馆脚本（一键导入版）.json",
+    "size": 346333,
+    "sha256": "07a41ea0ae8d32203d7cd254cc06082e908ae3acd3fc2384f6f9472b4cc7a94d"
+  }
+}
