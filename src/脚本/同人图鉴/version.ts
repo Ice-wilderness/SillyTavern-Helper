@@ -1,3 +1,5 @@
+import { defineScriptUpdateConfig } from '@util/script-updater';
+
 export const FANWORK_VERSION = '3.2.0';
 export const FANWORK_SCRIPT_BASE_NAME = '同人图鉴 · 绿灯动态联动';
 export const FANWORK_SCRIPT_NAME = `${FANWORK_SCRIPT_BASE_NAME} v${FANWORK_VERSION}`;
@@ -17,27 +19,6 @@ export const FANWORK_LEGACY_SCRIPT_IDS: readonly string[] = [
  */
 export const FANWORK_VERSION_MARKER = '__FANWORK_ATLAS_VERSION__:3.2.0__';
 
-export const FANWORK_UPDATE_CONFIG = Object.freeze({
-  owner: 'Ice-wilderness',
-  repo: 'SillyTavern-Helper',
-  branch: 'main',
-  manifestPath: 'releases/同人图鉴/update.json',
-  packagePath: 'releases/同人图鉴/同人图鉴-酒馆脚本（一键导入版）.json',
-  releasePageUrl:
-    'https://github.com/Ice-wilderness/SillyTavern-Helper/tree/main/releases/%E5%90%8C%E4%BA%BA%E5%9B%BE%E9%89%B4',
-  expectedScriptId: FANWORK_SCRIPT_ID,
-  devScriptId: FANWORK_DEV_SCRIPT_ID,
-  checkIntervalMs: 3600 * 1000,
-  tickMs: 5 * 60 * 1000,
-  firstCheckDelayMs: 6000,
-  requestTimeoutMs: 8000,
-  announcementTimeoutMs: 8000,
-  packageTimeoutMs: 30000,
-  maxChars: 64 * 1024,
-  maxAnnouncementChars: 4000,
-  maxPackageBytes: 16 * 1024 * 1024,
-});
-
 /**
  * 当前版本的发布说明（export-package.mjs 打包时会自动同步到 releases/同人图鉴/update.json）
  */
@@ -46,3 +27,20 @@ export const FANWORK_RELEASE_NOTES: readonly string[] = [
   '优化排除与筛选性能：毫秒级乐观界面刷新 + 550ms 合并后台写书 + 智绘姬白名单脏检查跳过无谓配置序列化',
   '支持按角色卡独立保存限定扫描作品与排除名单、绿灯角色按作品分组展示、点击角色展开所属作品与中文外貌特征，并全面升级高对比度防污染主题',
 ];
+
+export const FANWORK_UPDATE_CONFIG = defineScriptUpdateConfig({
+  scriptKey: 'fanwork-atlas',
+  displayName: '同人图鉴',
+  scriptBaseName: FANWORK_SCRIPT_BASE_NAME,
+  version: FANWORK_VERSION,
+  scriptId: FANWORK_SCRIPT_ID,
+  devScriptId: FANWORK_DEV_SCRIPT_ID,
+  legacyScriptIds: FANWORK_LEGACY_SCRIPT_IDS,
+  releaseDir: 'releases/同人图鉴',
+  packageFileName: '同人图鉴-酒馆脚本（一键导入版）.json',
+  versionTag: 'fanwork-atlas-version',
+  versionMarkerPrefix: '__FANWORK_ATLAS_VERSION__',
+  versionMarker: FANWORK_VERSION_MARKER,
+  versionConstName: 'FANWORK_VERSION',
+  releaseNotes: FANWORK_RELEASE_NOTES,
+});

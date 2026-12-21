@@ -1,99 +1,19 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import vm from 'node:vm';
-import ts from 'typescript';
 import { z } from 'zod';
+import { createTsModuleLoader } from '../../../scripts/lib/ts-loader.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const nodeRequire = createRequire(import.meta.url);
+const rootDir = path.resolve(__dirname, '../../..');
 
-/**
- * 在隔离上下文中转译并加载本目录的 TypeScript 模块（注入全局 z）
- */
-function createTsLoader() {
-  const cache = new Map();
-  const sandbox = {
-    console,
-    setTimeout,
-    clearTimeout,
-    setInterval,
-    clearInterval,
-    Date,
-    Math,
-    JSON,
-    Object,
-    Array,
-    Set,
-    Map,
-    Promise,
-    Error,
-    Boolean,
-    String,
-    Number,
-    RegExp,
-    URL,
-    Uint8Array,
-    Uint32Array,
-    DataView,
-    TextEncoder,
-    TextDecoder,
-    AbortController,
-    atob,
-    btoa,
-    encodeURIComponent,
-    decodeURIComponent,
-    z,
-  };
-  sandbox.globalThis = sandbox;
-  const ctx = vm.createContext(sandbox);
-
-  function loadModule(relPath) {
-    const resolved = path.resolve(
-      __dirname,
-      relPath.endsWith('.ts') ? relPath : `${relPath}.ts`,
-    );
-    if (cache.has(resolved)) {
-      return cache.get(resolved).exports;
-    }
-
-    const code = fs.readFileSync(resolved, 'utf8');
-    const transpiled = ts.transpileModule(code, {
-      compilerOptions: {
-        target: ts.ScriptTarget.ES2022,
-        module: ts.ModuleKind.CommonJS,
-        esModuleInterop: true,
-      },
-      fileName: resolved,
-    }).outputText;
-
-    const mod = { exports: {} };
-    cache.set(resolved, mod);
-
-    const localRequire = id => {
-      if (id.startsWith('./') || id.startsWith('../')) {
-        return loadModule(path.resolve(path.dirname(resolved), id));
-      }
-      return nodeRequire(id);
-    };
-
-    const wrapper = vm.runInContext(
-      `(function (exports, require, module, __filename, __dirname) {\n${transpiled}\n})`,
-      ctx,
-      { filename: resolved },
-    );
-    wrapper(mod.exports, localRequire, mod, resolved, path.dirname(resolved));
-    return mod.exports;
-  }
-
-  return { loadModule };
-}
-
-const { loadModule } = createTsLoader();
+const { loadModule } = createTsModuleLoader({
+  rootDir,
+  baseDir: __dirname,
+  extraGlobals: { z },
+});
 const schemaMod = loadModule('./schema.ts');
 const tplMod = loadModule('./worldbook-template.ts');
 const syncMod = loadModule('./sync-engine.ts');
@@ -102,38 +22,10 @@ const updaterMod = loadModule('./updater.ts');
 const scriptBtnMod = loadModule('./script-button.ts');
 
 // 为加载 store.ts 中的纯顺序辅助函数注入最小占位符
-const storeLoader = (() => {
-  const cache = new Map();
-  const sandbox = {
-    console,
-    setTimeout,
-    clearTimeout,
-    setInterval,
-    clearInterval,
-    Date,
-    Math,
-    JSON,
-    Object,
-    Array,
-    Set,
-    Map,
-    Promise,
-    Error,
-    Boolean,
-    String,
-    Number,
-    RegExp,
-    URL,
-    Uint8Array,
-    Uint32Array,
-    DataView,
-    TextEncoder,
-    TextDecoder,
-    AbortController,
-    atob,
-    btoa,
-    encodeURIComponent,
-    decodeURIComponent,
+const storeLoader = createTsModuleLoader({
+  rootDir,
+  baseDir: __dirname,
+  extraGlobals: {
     z,
     defineStore: (_id, setup) => setup,
     ref: v => ({ value: v }),
@@ -143,24 +35,8 @@ const storeLoader = (() => {
     SillyTavern: { getCurrentChatId: () => 'chat_1' },
     getVariables: () => ({}),
     insertOrAssignVariables: v => v,
-  };
-  sandbox.globalThis = sandbox;
-  const ctx = vm.createContext(sandbox);
-  function load(relPath) {
-    const resolved = path.resolve(__dirname, relPath.endsWith('.ts') ? relPath : `${relPath}.ts`);
-    if (cache.has(resolved)) return cache.get(resolved).exports;
-    const transpiled = ts.transpileModule(fs.readFileSync(resolved, 'utf8'), {
-      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true },
-    }).outputText;
-    const mod = { exports: {} };
-    cache.set(resolved, mod);
-    const localReq = id =>
-      id.startsWith('./') || id.startsWith('../') ? load(path.resolve(path.dirname(resolved), id)) : nodeRequire(id);
-    vm.runInContext(`(function (exports, require, module) {\n${transpiled}\n})`, ctx)(mod.exports, localReq, mod);
-    return mod.exports;
-  }
-  return load('./store.ts');
-})();
+  },
+}).loadModule('./store.ts');
 
 /**
  * 构建用于测试角色次要世界书绑定/解绑的内存酒馆适配器

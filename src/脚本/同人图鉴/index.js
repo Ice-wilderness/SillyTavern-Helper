@@ -1,21 +1,9 @@
+import { createScriptUpdaterController, formatUpdateTime } from '@util/script-updater';
 import {
   FANWORK_UPDATE_CONFIG,
   FANWORK_VERSION,
   FANWORK_VERSION_MARKER,
 } from './version';
-import {
-  compareScriptVersions,
-  computeUpdateInfo,
-  downloadUpdatePackage,
-  fetchManifestWithFallback,
-  formatAnnouncementSnippet,
-  formatUpdateTime,
-  getUpdateBadgeLevel,
-  installUpdatedScriptObject,
-  readUpdateNoticeStore,
-  validateUpdatedScriptJson,
-  writeUpdateNoticeStore,
-} from './updater';
 
 /**
  * 同人图鉴十万级全库 · 绿灯动态联动脚本 v2.7.3（酒馆助手 + 智绘姬 st-chatu8）
@@ -6715,41 +6703,7 @@ import {
   let vpResizeHandler = null;
 
 
-  // -------------------- 脚本在线自动更新引擎（仿天意：多源检查 + SHA-256 校验 + 免口令原地无损更新） --------------------
-  let scriptUpdateDisposed = false;
-  let scriptUpdateChecking = false;
-  let scriptUpdateApplying = false;
-  let scriptManualNoticeActive = false;
-  let scriptUpdateUrgentToasted = false;
-  let scriptUpdateInflight = null;
-  let scriptUpdateFirstTimer = null;
-  let scriptUpdateIntervalTimer = null;
-  let scriptManualBannerTimer = null;
-  let scriptUpdateStoreSnap = readUpdateNoticeStore();
-  let scriptManualBanner = null; // { kind: 'info'|'ok'|'warn'|'urgent', text, showAction }
-  let scriptApplyStatus = null;  // { kind: 'info'|'ok'|'warn'|'err', text }
-
-  function getScriptUpdateInfo() {
-    return computeUpdateInfo(scriptUpdateStoreSnap, FANWORK_VERSION);
-  }
-
-  function getScriptUpdateBadge() {
-    return getUpdateBadgeLevel(getScriptUpdateInfo(), cfg.autoCheckScriptUpdate !== false, scriptManualNoticeActive);
-  }
-
-  function setScriptManualBanner(kind, text, opts = {}) {
-    if (scriptManualBannerTimer) { clearTimeout(scriptManualBannerTimer); scriptManualBannerTimer = null; }
-    scriptManualBanner = text ? { kind, text, showAction: Boolean(opts.showAction) } : null;
-    renderScriptUpdateUI();
-    if (opts.autoHideMs && opts.autoHideMs > 0) {
-      scriptManualBannerTimer = setTimeout(() => {
-        scriptManualBannerTimer = null;
-        scriptManualBanner = null;
-        renderScriptUpdateUI();
-      }, opts.autoHideMs);
-    }
-  }
-
+  // -------------------- 脚本在线自动更新引擎（接入公共 @util/script-updater 控制器） --------------------
   function jumpToScriptUpdateSection() {
     const bd = topDoc.getElementById(BACKDROP_ID);
     const modal = topDoc.getElementById(MODAL_ID);
@@ -6765,25 +6719,50 @@ import {
     }, 60);
   }
 
-  function showClickableScriptUpdateToast(kind, msg) {
-    try {
-      const t = topWin.toastr || (typeof toastr !== 'undefined' ? toastr : null);
-      if (t && typeof t[kind] === 'function') {
-        t[kind](msg, '同人图鉴 · 版本更新', {
-          timeOut: kind === 'warning' ? 9000 : 6500,
-          onclick: () => { jumpToScriptUpdateSection(); },
-        });
-        return;
+  const scriptUpdater = createScriptUpdaterController(FANWORK_UPDATE_CONFIG, {
+    isAutoCheckEnabled: () => cfg.autoCheckScriptUpdate !== false,
+    onOpenUpdatePanel: jumpToScriptUpdateSection,
+    onStateChange: () => { renderScriptUpdateUI(); },
+    toastAnnouncementOnManual: false,
+    notify: (level, message) => {
+      if (level === 'success') {
+        showToast(`✅ ${message}`);
+      } else if (level === 'warning' || level === 'error') {
+        showToast(message.startsWith('更新失败：') ? `🔴 ${message}` : message, true);
+      } else {
+        showToast(message);
       }
-    } catch {}
-    showToast(msg, kind === 'warning');
-  }
+    },
+    notifyClickable: (level, message, title, onClick) => {
+      try {
+        const t = topWin.toastr || (typeof toastr !== 'undefined' ? toastr : null);
+        if (t && typeof t[level] === 'function') {
+          t[level](message, title, {
+            timeOut: level === 'warning' ? 9000 : 6500,
+            onclick: onClick,
+          });
+          return;
+        }
+      } catch {}
+      showToast(message, level === 'warning');
+    },
+    messages: {
+      toastTitle: '同人图鉴 · 版本更新',
+      announcementToastTitle: '同人图鉴 · 版本更新',
+      checkingBannerText: '正在从 GitHub / jsDelivr 检查最新版本与公告…',
+      validatingText: (source, latest) => `已从 ${source} 获取 v${latest} 更新包，正在校验体积、SHA-256 与防降级…`,
+      inplaceSuccessText: (version) => `已无损升级到 v${version}！酒馆助手将自动重载（若几秒后版本号未刷新，请手动按 F5 刷新页面）`,
+      downloadFallbackText: (version, reason) => `校验通过，但${reason}：已为您导出 v${version} 脚本文件，在酒馆助手中覆盖导入即可（配置与词库均不会丢失）`,
+      applyErrorPrefix: '更新失败：',
+    },
+  });
 
   function renderScriptUpdateUI() {
     const modal = topDoc.getElementById(MODAL_ID);
     if (!modal) return;
-    const info = getScriptUpdateInfo();
-    const badge = getScriptUpdateBadge();
+    const updState = scriptUpdater.getState();
+    const info = updState.info;
+    const badge = updState.badgeLevel;
     const m = info.manifest;
 
     const topChip = modal.querySelector('#fg_script_upd_chip');
@@ -6800,8 +6779,8 @@ import {
 
     const topBtn = modal.querySelector('#fg_script_upd_top_btn');
     if (topBtn) {
-      topBtn.disabled = scriptUpdateChecking || scriptUpdateApplying;
-      topBtn.textContent = scriptUpdateChecking ? '检查中…' : '检查更新';
+      topBtn.disabled = updState.checking || updState.applying;
+      topBtn.textContent = updState.checking ? '检查中…' : '检查更新';
     }
 
     const tabDot = modal.querySelector('#fg_settings_upd_dot');
@@ -6811,12 +6790,12 @@ import {
 
     const inlineBar = modal.querySelector('#fg_script_upd_inline');
     if (inlineBar) {
-      if (scriptManualBanner && scriptManualBanner.text) {
-        inlineBar.className = `fg-upd-inline show ${scriptManualBanner.kind || 'info'}`;
+      if (updState.manualBanner && updState.manualBanner.text) {
+        inlineBar.className = `fg-upd-inline show ${updState.manualBanner.kind || 'info'}`;
         const txtEl = modal.querySelector('#fg_script_upd_inline_txt');
         const goBtn = modal.querySelector('#fg_script_upd_inline_go');
-        if (txtEl) txtEl.textContent = scriptManualBanner.text;
-        if (goBtn) goBtn.style.display = scriptManualBanner.showAction ? 'inline-flex' : 'none';
+        if (txtEl) txtEl.textContent = updState.manualBanner.text;
+        if (goBtn) goBtn.style.display = updState.manualBanner.showAction ? 'inline-flex' : 'none';
       } else {
         inlineBar.className = 'fg-upd-inline';
       }
@@ -6827,8 +6806,8 @@ import {
 
     const checkBtn = modal.querySelector('#fg_script_upd_check_btn');
     if (checkBtn) {
-      checkBtn.disabled = scriptUpdateChecking || scriptUpdateApplying;
-      checkBtn.textContent = scriptUpdateChecking ? '🔄 检查中…' : '🔄 立即检查';
+      checkBtn.disabled = updState.checking || updState.applying;
+      checkBtn.textContent = updState.checking ? '🔄 检查中…' : '🔄 立即检查';
     }
 
     const sumEl = modal.querySelector('#fg_script_upd_summary');
@@ -6886,222 +6865,27 @@ import {
         }
         if (actionsEl) actionsEl.style.display = info.hasNewer ? 'flex' : 'none';
         if (applyBtn && m) {
-          applyBtn.disabled = scriptUpdateApplying;
-          applyBtn.textContent = scriptUpdateApplying ? '正在下载并无损更新…' : `⬇️ 一键更新至 v${m.latest}`;
+          applyBtn.disabled = updState.applying;
+          applyBtn.textContent = updState.applying ? '正在下载并无损更新…' : `⬇️ 一键更新至 v${m.latest}`;
         }
         if (linkEl) linkEl.href = (m && m.url) || FANWORK_UPDATE_CONFIG.releasePageUrl;
         if (ignBtn) {
           ignBtn.style.display = (info.hasNewer && !info.urgent && !info.ignored) ? 'inline-flex' : 'none';
-          ignBtn.disabled = scriptUpdateApplying;
+          ignBtn.disabled = updState.applying;
         }
       }
     }
 
     const stEl = modal.querySelector('#fg_script_upd_apply_status');
     if (stEl) {
-      if (scriptApplyStatus && scriptApplyStatus.text) {
+      if (updState.applyStatus && updState.applyStatus.text) {
         stEl.style.display = 'block';
-        stEl.className = `fg-upd-status ${scriptApplyStatus.kind || 'info'}`;
-        stEl.textContent = scriptApplyStatus.text;
+        stEl.className = `fg-upd-status ${updState.applyStatus.kind || 'info'}`;
+        stEl.textContent = updState.applyStatus.text;
       } else {
         stEl.style.display = 'none';
       }
     }
-  }
-
-  function maybeToastScriptUpdate(info, manual) {
-    const m = info.manifest;
-    if (!m) return;
-    if (!manual && info.announcement) {
-      const annHash = `${m.latest}|${info.announcement.slice(0, 80)}`;
-      if (info.store.toastedNoticeHash !== annHash) {
-        scriptUpdateStoreSnap = writeUpdateNoticeStore({ toastedNoticeHash: annHash });
-        showClickableScriptUpdateToast('info', `公告：${formatAnnouncementSnippet(info.announcement)}`);
-      }
-    }
-    if (!info.hasNewer) return;
-    if (info.urgent) {
-      if (!manual && scriptUpdateUrgentToasted) return;
-      scriptUpdateUrgentToasted = true;
-      showClickableScriptUpdateToast('warning', `当前 ${SCRIPT_VERSION} 低于安全基线，建议尽快更新到 v${m.latest}（点此一键更新）`);
-      return;
-    }
-    if (!manual) {
-      if (info.ignored) return;
-      if (info.store.toastedVersion && compareScriptVersions(info.store.toastedVersion, m.latest) >= 0) return;
-    }
-    scriptUpdateStoreSnap = writeUpdateNoticeStore({ toastedVersion: m.latest });
-    showClickableScriptUpdateToast('info', `发现新版本 v${m.latest}（当前 ${SCRIPT_VERSION}），点此查看更新内容并一键更新`);
-  }
-
-  function afterScriptUpdateChanged(manual, result) {
-    if (scriptUpdateDisposed) return;
-    scriptUpdateStoreSnap = readUpdateNoticeStore();
-    const info = getScriptUpdateInfo();
-    if (manual) {
-      scriptManualNoticeActive = Boolean(result && result.ok && info.hasNewer && (!info.ignored || info.urgent));
-    }
-    if (manual && result) {
-      if (!result.ok) {
-        const why = (result.errors || []).slice(0, 4).join('；');
-        const msg = `检查更新失败：GitHub / jsDelivr 均无法连接${why ? `（${why}）` : ''}`;
-        setScriptManualBanner('warn', msg, { showAction: false, autoHideMs: 8000 });
-        showToast(msg, true);
-      } else if (!info.hasNewer) {
-        const cdnTip = /jsDelivr/.test(result.source || '') ? '；GitHub 直连失败，镜像缓存可能存在延迟' : '';
-        const msg = `当前 ${SCRIPT_VERSION} 已是最新版本（来源：${result.source || '-'}${cdnTip}）`;
-        setScriptManualBanner('ok', msg, { showAction: false, autoHideMs: 6500 });
-        showToast(`✅ ${msg}`);
-      } else if (info.manifest) {
-        const msg = info.urgent
-          ? `当前 ${SCRIPT_VERSION} 低于安全基线，建议尽快更新到 v${info.manifest.latest}`
-          : `发现新版本 v${info.manifest.latest}（当前 ${SCRIPT_VERSION}）${info.ignored ? '（已忽略，仍可更新）' : ''}`;
-        setScriptManualBanner(info.urgent ? 'urgent' : 'ok', msg, { showAction: true, autoHideMs: 0 });
-      }
-    }
-    renderScriptUpdateUI();
-    maybeToastScriptUpdate(info, manual);
-  }
-
-  async function checkForScriptUpdates(options = {}) {
-    const manual = options.manual === true;
-    const silent = options.silent === true;
-    if (scriptUpdateDisposed) return { ok: false, skipped: 'disposed' };
-    if (!manual && cfg.autoCheckScriptUpdate === false) return { ok: false, skipped: 'disabled' };
-    if (!manual) {
-      const last = Number(readUpdateNoticeStore().checkedAt || 0);
-      const now = Date.now();
-      if (last > 0 && now >= last && now - last < FANWORK_UPDATE_CONFIG.checkIntervalMs) {
-        afterScriptUpdateChanged(false, null);
-        return { ok: false, skipped: 'throttled' };
-      }
-    }
-    if (!scriptUpdateInflight) {
-      scriptUpdateInflight = (async () => {
-        scriptUpdateStoreSnap = writeUpdateNoticeStore({ checkedAt: Date.now() });
-        scriptUpdateChecking = true;
-        if (manual && !silent) {
-          setScriptManualBanner('info', '正在从 GitHub / jsDelivr 检查最新版本与公告…', { showAction: false, autoHideMs: 0 });
-        } else {
-          renderScriptUpdateUI();
-        }
-        try {
-          const prevManifest = readUpdateNoticeStore().manifest || null;
-          const res = await fetchManifestWithFallback(manual, { prevManifest });
-          if (scriptUpdateDisposed) return { ok: false, skipped: 'disposed' };
-          if (res.ok && res.manifest) {
-            const now = Date.now();
-            scriptUpdateStoreSnap = writeUpdateNoticeStore({
-              checkedAt: now,
-              okAt: now,
-              source: res.source || '',
-              error: '',
-              manifest: res.manifest,
-            });
-            return res;
-          }
-          scriptUpdateStoreSnap = writeUpdateNoticeStore({
-            checkedAt: Date.now(),
-            error: (res.errors || []).join('；'),
-          });
-          return res;
-        } finally {
-          scriptUpdateChecking = false;
-          scriptUpdateInflight = null;
-        }
-      })();
-    }
-    const result = await scriptUpdateInflight;
-    if (silent) {
-      scriptUpdateStoreSnap = readUpdateNoticeStore();
-      renderScriptUpdateUI();
-    } else {
-      afterScriptUpdateChanged(manual, result);
-    }
-    return result;
-  }
-
-  async function applyOneClickScriptUpdate() {
-    if (scriptUpdateDisposed || scriptUpdateApplying) return;
-    scriptUpdateApplying = true;
-    scriptApplyStatus = { kind: 'info', text: '正在同步最新版本信息…' };
-    renderScriptUpdateUI();
-    try {
-      if (scriptUpdateInflight) {
-        try { await scriptUpdateInflight; } catch {}
-      }
-      const checkRes = await checkForScriptUpdates({ manual: true, silent: true });
-      const info = getScriptUpdateInfo();
-      const m = info.manifest;
-      if (!checkRes.ok && (!m || !info.hasNewer || !m.package)) {
-        const why = (checkRes.errors || []).slice(0, 4).join('；');
-        throw new Error(`同步最新版本信息失败：GitHub / jsDelivr 均无法连接${why ? `（${why}）` : ''}`);
-      }
-      if (!m || !info.hasNewer) {
-        const okMsg = `当前 ${SCRIPT_VERSION} 已是最新版本${m && m.latest ? `（线上最新 v${m.latest}）` : ''}，无需更新`;
-        scriptApplyStatus = { kind: 'ok', text: okMsg };
-        showToast(`✅ ${okMsg}`);
-        return;
-      }
-      if (!m.package) {
-        const warnMsg = `已检测到新版本 v${m.latest}，但清单未提供自动更新包，请点击「前往发布页」手动下载导入`;
-        scriptApplyStatus = { kind: 'warn', text: warnMsg };
-        showToast(warnMsg, true);
-        return;
-      }
-      const cacheTip = !checkRes.ok ? '（实时同步失败，改用本地缓存清单）' : '';
-      const { rawText, source } = await downloadUpdatePackage(m.package, {
-        isDisposed: () => scriptUpdateDisposed,
-        onProgress: (msg) => {
-          scriptApplyStatus = { kind: 'info', text: `${msg}${cacheTip}` };
-          renderScriptUpdateUI();
-        },
-      });
-      scriptApplyStatus = { kind: 'info', text: `已从 ${source} 获取 v${m.latest} 更新包，正在校验体积、SHA-256 与防降级…` };
-      renderScriptUpdateUI();
-      const { obj, version } = validateUpdatedScriptJson(rawText, m.latest, FANWORK_VERSION);
-      scriptUpdateStoreSnap = writeUpdateNoticeStore({ ignoredVersion: '' });
-      scriptApplyStatus = { kind: 'info', text: `校验通过，正在原地无损写入 v${version}…` };
-      renderScriptUpdateUI();
-
-      const installRes = await installUpdatedScriptObject(obj, rawText, version);
-      if (installRes.mode === 'inplace') {
-        const okMsg = `✅ 已无损升级到 v${version}！酒馆助手将自动重载（若几秒后版本号未刷新，请手动按 F5 刷新页面）`;
-        scriptApplyStatus = { kind: 'ok', text: okMsg };
-        showToast(okMsg);
-      } else {
-        const dlMsg = `校验通过，但${installRes.reason}：已为您导出 v${version} 脚本文件，在酒馆助手中覆盖导入即可（配置与词库均不会丢失）`;
-        scriptApplyStatus = { kind: 'warn', text: dlMsg };
-        showToast(dlMsg);
-      }
-    } catch (err) {
-      const msg = (err && err.message) ? err.message : String(err);
-      scriptApplyStatus = { kind: 'err', text: `更新失败：${msg}` };
-      showToast(`🔴 更新失败：${msg}`, true);
-    } finally {
-      scriptUpdateApplying = false;
-      scriptUpdateStoreSnap = readUpdateNoticeStore();
-      renderScriptUpdateUI();
-    }
-  }
-
-  function startScriptUpdateSchedule() {
-    if (scriptUpdateIntervalTimer !== null || scriptUpdateDisposed) return;
-    const tick = () => {
-      if (scriptUpdateDisposed) return;
-      checkForScriptUpdates().catch(() => {});
-    };
-    scriptUpdateFirstTimer = setTimeout(() => {
-      scriptUpdateFirstTimer = null;
-      tick();
-    }, FANWORK_UPDATE_CONFIG.firstCheckDelayMs);
-    scriptUpdateIntervalTimer = setInterval(tick, FANWORK_UPDATE_CONFIG.tickMs);
-  }
-
-  function stopScriptUpdateSchedule() {
-    if (scriptUpdateFirstTimer !== null) { clearTimeout(scriptUpdateFirstTimer); scriptUpdateFirstTimer = null; }
-    if (scriptUpdateIntervalTimer !== null) { clearInterval(scriptUpdateIntervalTimer); scriptUpdateIntervalTimer = null; }
-    if (scriptManualBannerTimer !== null) { clearTimeout(scriptManualBannerTimer); scriptManualBannerTimer = null; }
   }
 
   function mountUI() {
@@ -7699,26 +7483,16 @@ import {
 
     modal.querySelector('#fg_close_btn').addEventListener('click', closeModal);
     modal.querySelector('#fg_script_upd_chip')?.addEventListener('click', jumpToScriptUpdateSection);
-    modal.querySelector('#fg_script_upd_top_btn')?.addEventListener('click', () => { checkForScriptUpdates({ manual: true }); });
+    modal.querySelector('#fg_script_upd_top_btn')?.addEventListener('click', () => { scriptUpdater.checkForUpdates({ manual: true }); });
     modal.querySelector('#fg_script_upd_inline_go')?.addEventListener('click', jumpToScriptUpdateSection);
-    modal.querySelector('#fg_script_upd_inline_close')?.addEventListener('click', () => setScriptManualBanner('info', ''));
-    modal.querySelector('#fg_script_upd_check_btn')?.addEventListener('click', () => { checkForScriptUpdates({ manual: true }); });
-    modal.querySelector('#fg_script_upd_apply_btn')?.addEventListener('click', () => { applyOneClickScriptUpdate(); });
-    modal.querySelector('#fg_script_upd_ignore_btn')?.addEventListener('click', () => {
-      const info = getScriptUpdateInfo();
-      if (!info.hasNewer || info.urgent || !info.manifest) return;
-      scriptManualNoticeActive = false;
-      setScriptManualBanner('info', '');
-      scriptUpdateStoreSnap = writeUpdateNoticeStore({ ignoredVersion: info.manifest.latest, toastedVersion: info.manifest.latest });
-      renderScriptUpdateUI();
-      showToast(`已忽略 v${info.manifest.latest}，发布更新版本时再提醒`);
-    });
+    modal.querySelector('#fg_script_upd_inline_close')?.addEventListener('click', () => { scriptUpdater.clearManualBanner(); });
+    modal.querySelector('#fg_script_upd_check_btn')?.addEventListener('click', () => { scriptUpdater.checkForUpdates({ manual: true }); });
+    modal.querySelector('#fg_script_upd_apply_btn')?.addEventListener('click', () => { scriptUpdater.applyOneClickUpdate(); });
+    modal.querySelector('#fg_script_upd_ignore_btn')?.addEventListener('click', () => { scriptUpdater.ignoreCurrentUpdate(); });
     modal.querySelector('#fg_auto_check_upd')?.addEventListener('change', (e) => {
       cfg.autoCheckScriptUpdate = Boolean(e.target.checked);
-      if (!cfg.autoCheckScriptUpdate) scriptManualNoticeActive = false;
       saveCfg();
-      renderScriptUpdateUI();
-      if (cfg.autoCheckScriptUpdate) checkForScriptUpdates();
+      scriptUpdater.onAutoCheckChanged(cfg.autoCheckScriptUpdate, { silent: true });
     });
     modal.querySelector('#fg_quick_scan').addEventListener('click', () => { invalidateScanCaches(); runSync(true, '手动点击扫描'); });
     modal.querySelector('#fg_guide_back')?.addEventListener('click', () => switchToTab(lastNonGuideTab || 'status'));
@@ -10396,8 +10170,7 @@ import {
 
   function cleanupUI() {
     isDestroyed = true;
-    scriptUpdateDisposed = true;
-    stopScriptUpdateSchedule();
+    scriptUpdater.dispose();
     if (legacyMigrateTimer) { clearTimeout(legacyMigrateTimer); legacyMigrateTimer = null; }
     terminateScanWorker();
     if (perfStats.fpsRafId) { cancelAnimationFrame(perfStats.fpsRafId); perfStats.fpsRafId = 0; perfStats.fpsActive = false; }
@@ -10470,7 +10243,7 @@ import {
     } catch {}
     mountUI();
     bindEvents();
-    startScriptUpdateSchedule();
+    scriptUpdater.startSchedule();
     try {
       const __idbT0 = performance.now();
       const [saved, bakExists] = await Promise.all([loadPackFromDB(), hasBackupInDB().catch(() => false)]);

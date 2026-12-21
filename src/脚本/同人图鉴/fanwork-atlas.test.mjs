@@ -1,75 +1,17 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import vm from 'node:vm';
-import ts from 'typescript';
+import { createTsModuleLoader } from '../../../scripts/lib/ts-loader.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '../../..');
-const nodeRequire = createRequire(import.meta.url);
 
-function loadTsModules() {
-  const cache = new Map();
-  const sandbox = {
-    console,
-    Date,
-    Math,
-    JSON,
-    Object,
-    Array,
-    Set,
-    Map,
-    Boolean,
-    String,
-    Number,
-    RegExp,
-    URL,
-    Uint8Array,
-    Uint32Array,
-    DataView,
-    TextDecoder,
-    TextEncoder,
-    AbortController,
-    setTimeout,
-    clearTimeout,
-    atob,
-    btoa,
-    crypto: globalThis.crypto,
-  };
-  sandbox.globalThis = sandbox;
-  const ctx = vm.createContext(sandbox);
-
-  function loadTs(relPath) {
-    const resolved = path.resolve(__dirname, relPath.endsWith('.ts') ? relPath : `${relPath}.ts`);
-    if (cache.has(resolved)) return cache.get(resolved).exports;
-    const transpiled = ts.transpileModule(fs.readFileSync(resolved, 'utf8'), {
-      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true },
-    }).outputText;
-    const mod = { exports: {} };
-    cache.set(resolved, mod);
-    const localRequire = id =>
-      id.startsWith('./') || id.startsWith('../')
-        ? loadTs(path.resolve(path.dirname(resolved), id))
-        : nodeRequire(id);
-    vm.runInContext(`(function (exports, require, module) {\n${transpiled}\n})`, ctx)(
-      mod.exports,
-      localRequire,
-      mod,
-    );
-    return mod.exports;
-  }
-
-  return {
-    version: loadTs('./version.ts'),
-    updater: loadTs('./updater.ts'),
-  };
-}
-
-const { version, updater } = loadTsModules();
+const { loadModule } = createTsModuleLoader({ rootDir, baseDir: __dirname });
+const version = loadModule('./version.ts');
+const updater = loadModule('./updater.ts');
 
 test('compareScriptVersions 语义版本与后缀比较正确', () => {
   assert.equal(updater.compareScriptVersions('3.2.0', '3.2.0'), 0);
