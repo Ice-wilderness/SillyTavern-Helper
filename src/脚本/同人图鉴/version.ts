@@ -1,6 +1,6 @@
 import { defineScriptUpdateConfig } from '@util/script-updater';
 
-export const FANWORK_VERSION = '3.2.0';
+export const FANWORK_VERSION = '3.3.0';
 export const FANWORK_SCRIPT_BASE_NAME = '同人图鉴 · 绿灯动态联动';
 export const FANWORK_SCRIPT_NAME = `${FANWORK_SCRIPT_BASE_NAME} v${FANWORK_VERSION}`;
 export const FANWORK_SCRIPT_ID = '6a27a0d6-1a46-4517-96b2-6b2cd734e97a';
@@ -17,15 +17,15 @@ export const FANWORK_LEGACY_SCRIPT_IDS: readonly string[] = [
 /**
  * 嵌入到编译产物中的版本标识字符串（必须为字面量，确保 Terser 压缩后保持原样用于更新包完整性校验）
  */
-export const FANWORK_VERSION_MARKER = '__FANWORK_ATLAS_VERSION__:3.2.0__';
+export const FANWORK_VERSION_MARKER = '__FANWORK_ATLAS_VERSION__:3.3.0__';
 
 /**
  * 当前版本的发布说明（export-package.mjs 打包时会自动同步到 releases/同人图鉴/update.json）
  */
 export const FANWORK_RELEASE_NOTES: readonly string[] = [
-  '新增脚本内自动检查更新与免口令一键原地无损更新（GitHub Raw/API + jsDelivr 多源自动切换与 SHA-256 完整性校验）',
-  '优化排除与筛选性能：毫秒级乐观界面刷新 + 550ms 合并后台写书 + 智绘姬白名单脏检查跳过无谓配置序列化',
-  '支持按角色卡独立保存限定扫描作品与排除名单、绿灯角色按作品分组展示、点击角色展开所属作品与中文外貌特征，并全面升级高对比度防污染主题',
+  '绿灯区批量管理新增「排整作」按钮，区分单角色排除与整部作品排除，支持勾选后一键整部屏蔽并可撤销',
+  '绿灯按作品分组的单人零散区新增「排零散作品」快捷按钮，全作品目录页新增「批量排除」模式（支持全选本页批量排除与恢复）',
+  '排除名单的搜索筛选、全选当前筛选与批量恢复同步支持整部作品排除胶囊',
 ];
 
 export const FANWORK_UPDATE_CONFIG = defineScriptUpdateConfig({

@@ -278,3 +278,16 @@ export function reloadOnChatChange(): EventOnReturn {
   });
 }
 ```
+
+## 脚本在线更新与提交前检查
+
+部分脚本（如 `src/脚本/同人图鉴`、`src/脚本/天意` 等）内置了在线自动更新机制，依赖仓库 `releases/<脚本名>/update.json` 与一键导入版 JSON 中的版本号、更新说明、版本标记和 SHA-256 校验值触发用户端更新。
+
+当完成脚本开发或修改，并在我要求「提交」时，**提交前必须先检查本次改动的脚本是否具备在线更新功能**（检查特征：脚本目录内存在 `version.ts`、`updater.ts`、`export-package.mjs`，引用 `@util/script-updater` / `defineScriptUpdateConfig`，或存在对应的 `releases/<脚本名>/update.json`）。
+
+只要涉及具备在线更新功能的脚本且本次有功能/修复变更，**必须先完成以下全部发布准备步骤，再执行提交**：
+
+1. **递增版本号与版本标记**：按语义化版本更新 `version.ts` 中的版本常量（如 `*_VERSION`：问题修复递增补丁位，新增功能递增次版本位）及字面量版本标记（`*_VERSION_MARKER`，必须与版本号保持严格一致，便于打包产物和更新校验识别）。
+2. **更新发布说明**：同步更新 `version.ts` 中的 `*_RELEASE_NOTES`（简洁准确地写明本版本改动，打包时会自动写入 `releases/<脚本名>/update.json`），必要时同步 `export-package.mjs` 中的脚本说明文本。
+3. **重新构建与导出更新包**：依次运行 `pnpm build` 和对应脚本的打包脚本（`node src/脚本/<脚本名>/export-package.mjs`），同步更新 `dist/<脚本名>/`、`releases/<脚本名>/update.json`（含最新 `latest`、`notes`、`package.size` 与 `package.sha256`）以及一键导入版 / 开发监听版 JSON。
+4. **测试校验与产物清理**：运行该脚本的自动化测试（如 `node --test src/脚本/<脚本名>/*.test.mjs`），确认版本标记、包体体积与 SHA-256 完全一致；清理或还原因全量 `pnpm build` 产生的无关示例或未改动脚本产物后，再执行提交。

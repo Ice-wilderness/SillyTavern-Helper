@@ -101,6 +101,9 @@ import {
   let activeSelIds = new Set();
   let blockedBatchMode = false;
   let blockedSelIds = new Set();
+  let blockedSelWorks = new Set();
+  let workDirBatchMode = false;
+  let workDirSelTags = new Set();
   let lastBlockedFloorHits = [];
   let lastBatchUndo = null;
   let isHotSplitMode = false;
@@ -1636,6 +1639,80 @@ import {
     const cur = getTargetBlockedWorks();
     setTargetBlockedWorks([...cur, wtag]);
     return true;
+  }
+
+  function addBlockedWorkTags(wtags) {
+    const valid = Array.from(new Set((wtags || []).filter((w) => typeof w === 'string' && w && w !== '__unknown__')));
+    if (valid.length === 0) return [];
+    const cur = getTargetBlockedWorks();
+    const curSet = new Set(cur);
+    const added = valid.filter((w) => !curSet.has(w));
+    if (added.length > 0) setTargetBlockedWorks([...cur, ...added]);
+    return added;
+  }
+
+  function removeBlockedWorkTags(wtags, fromAllIfMissingInTarget = false) {
+    const rmSet = new Set((wtags || []).filter((w) => typeof w === 'string' && w));
+    if (rmSet.size === 0) return 0;
+    const cur = getTargetBlockedWorks();
+    const next = cur.filter((w) => !rmSet.has(w));
+    let removed = cur.length - next.length;
+    if (removed > 0) setTargetBlockedWorks(next);
+    if (fromAllIfMissingInTarget) {
+      const sc = getActiveCardScope();
+      if (sc.isCard && cfg.cardBlockedWorks && Array.isArray(cfg.cardBlockedWorks[sc.key])) {
+        const before = cfg.cardBlockedWorks[sc.key].length;
+        const nextC = cfg.cardBlockedWorks[sc.key].filter((w) => !rmSet.has(w));
+        if (nextC.length !== before) {
+          removed += before - nextC.length;
+          if (nextC.length > 0) cfg.cardBlockedWorks[sc.key] = nextC;
+          else delete cfg.cardBlockedWorks[sc.key];
+        }
+      }
+      if (Array.isArray(cfg.blockedWorks)) {
+        const before = cfg.blockedWorks.length;
+        const nextG = cfg.blockedWorks.filter((w) => !rmSet.has(w));
+        if (nextG.length !== before) {
+          removed += before - nextG.length;
+          cfg.blockedWorks = nextG;
+        }
+      }
+    }
+    return removed;
+  }
+
+  function collectSelectedActiveWorks() {
+    const workTagList = [];
+    const workTagSet = new Set();
+    const selItems = [];
+    let totalWorkChars = 0;
+    let partialWorksCount = 0;
+    const groupTotalByWtag = new Map();
+    const groupSelByWtag = new Map();
+    for (const m of lastMatched) {
+      const wt = m.wtag || recordWorkTag[m.idx] || '';
+      if (wt && wt !== '__unknown__') {
+        groupTotalByWtag.set(wt, (groupTotalByWtag.get(wt) || 0) + 1);
+      }
+      const cid = m.cid || recordIds[m.idx];
+      if (!cid || !activeSelIds.has(cid)) continue;
+      selItems.push(m);
+      if (wt && wt !== '__unknown__') {
+        groupSelByWtag.set(wt, (groupSelByWtag.get(wt) || 0) + 1);
+        if (!workTagSet.has(wt)) {
+          workTagSet.add(wt);
+          workTagList.push(wt);
+          const wo = workByTag.get(wt);
+          totalWorkChars += (wo && wo.count) ? wo.count : 0;
+        }
+      }
+    }
+    for (const wt of workTagList) {
+      if ((groupSelByWtag.get(wt) || 0) < (groupTotalByWtag.get(wt) || 0)) {
+        partialWorksCount++;
+      }
+    }
+    return { workTagList, selItems, totalWorkChars, partialWorksCount };
   }
 
   // -------------------- 四维智能相关度打分排序（主线程与 Worker 同构） --------------------
@@ -5918,6 +5995,24 @@ import {
         border-color: var(--fg-accent);
         box-shadow: inset 3px 0 0 var(--fg-accent);
       }
+      #${MODAL_ID} .fg-work-card.batch-sel {
+        background-color: #fff7ed !important;
+        border-color: #ea580c !important;
+        box-shadow: inset 3px 0 0 #ea580c;
+      }
+      #${MODAL_ID}.dark .fg-work-card.batch-sel {
+        background-color: rgba(234, 88, 12, 0.18) !important;
+        border-color: #fb923c !important;
+        box-shadow: inset 3px 0 0 #fb923c;
+      }
+      #${MODAL_ID} .fg-work-card.batch-sel .fg-wc-name {
+        color: #c2410c !important;
+        -webkit-text-fill-color: #c2410c !important;
+      }
+      #${MODAL_ID}.dark .fg-work-card.batch-sel .fg-wc-name {
+        color: #fdba74 !important;
+        -webkit-text-fill-color: #fdba74 !important;
+      }
       #${MODAL_ID} .fg-wc-name {
         font-size: 12.5px;
         font-weight: 600;
@@ -6074,6 +6169,16 @@ import {
         color: #ffffff !important;
         -webkit-text-fill-color: #ffffff !important;
         border-color: #dc2626 !important;
+      }
+      #${MODAL_ID} .fg-btn.work-danger {
+        background-color: #c2410c !important;
+        color: #ffffff !important;
+        -webkit-text-fill-color: #ffffff !important;
+        border-color: #c2410c !important;
+      }
+      #${MODAL_ID} .fg-btn.work-danger:hover:not(:disabled) {
+        background-color: #9a3412 !important;
+        border-color: #9a3412 !important;
       }
       #${MODAL_ID} .fg-btn.warn-soft {
         background-color: var(--fg-blk-bg, #fef2f2) !important;
@@ -7000,7 +7105,8 @@ import {
             <div id="fg_active_batch_bar" class="fg-batch-bar" style="display:none;">
               <button id="fg_active_sel_all" class="fg-btn sm sec" type="button">全选</button>
               <button id="fg_active_sel_stray" class="fg-btn sm sec" type="button" style="display:none;" title="自动勾选所有仅单人零散命中的杂项作品角色，保留多人共现的主力作品不勾">⚡ 仅勾单人杂项 (0)</button>
-              <button id="fg_active_blk_sel" class="fg-btn sm danger" type="button" disabled>排除所选 (0)</button>
+              <button id="fg_active_blk_sel" class="fg-btn sm danger" type="button" disabled title="仅排除所选角色，不影响同作品未出场角色">排除角色 (0)</button>
+              <button id="fg_active_blk_works_sel" class="fg-btn sm work-danger" type="button" disabled title="批量排除所选角色所属的整部作品（含未出场角色），支持一键撤销">排整作 (0部)</button>
               <button id="fg_active_keep_sel" class="fg-btn sm green" type="button" disabled>只留所选 (0)</button>
               <button id="fg_active_batch_done" class="fg-btn sm sec" type="button">完成</button>
             </div>
@@ -7063,8 +7169,8 @@ import {
           <div id="fg_works_dir_card" class="fg-card">
             <div class="fg-row" style="margin-bottom:8px;">
               <strong id="fg_work_header" style="font-size:13.5px;">全作品目录</strong>
-              <div style="display:flex;gap:6px;align-items:center;">
-                <div style="display:flex;gap:6px;align-items:center;"><button id="fg_diy_new_btn" class="fg-btn sm green" type="button">＋ 自建DIY</button><button id="fg_open_global_char" class="fg-btn sm sec" type="button">直接搜角色 ›</button></div>
+              <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;"><button id="fg_work_batch_btn" class="fg-btn sm sec" type="button" title="批量勾选多部作品，一键整部排除或恢复">批量排除</button><button id="fg_diy_new_btn" class="fg-btn sm green" type="button">＋ 自建DIY</button><button id="fg_open_global_char" class="fg-btn sm sec" type="button">直接搜角色 ›</button></div>
                 <button id="fg_scope_clear" class="fg-btn sm sec" type="button" style="display:none;">恢复全库扫描</button>
               </div>
             </div>
@@ -7098,6 +7204,12 @@ import {
               </select>
             </div>
             <div id="fg_franchise_bar" class="fg-franchise-bar"><span id="fg_franchise_title" style="font-weight:700;"></span><button id="fg_franchise_back" class="fg-btn sm sec" type="button">← 返回全作品</button></div>
+            <div id="fg_work_batch_bar" class="fg-batch-bar" style="display:none;">
+              <button id="fg_work_sel_page" class="fg-btn sm sec" type="button">☐ 全选本页 (0/0)</button>
+              <button id="fg_work_blk_sel" class="fg-btn sm work-danger" type="button" disabled>排除所选作品 (0部)</button>
+              <button id="fg_work_unblk_sel" class="fg-btn sm green" type="button" style="display:none;" disabled>恢复所选作品 (0部)</button>
+              <button id="fg_work_batch_done" class="fg-btn sm sec" type="button">完成</button>
+            </div>
           <div id="fg_work_chips" class="fg-work-grid"></div>
             <div id="fg_work_pager" class="fg-pager">
               <button id="fg_work_prev" class="fg-btn sm sec" type="button">‹ 上页</button>
@@ -8114,14 +8226,18 @@ import {
     modal.querySelector('#fg_blk_mode_card')?.addEventListener('click', () => {
       cfg.blockScopeMode = 'card';
       blockedSelIds.clear();
+      blockedSelWorks.clear();
       saveCfg();
       updatePanelUI();
+      renderWorkChips(false);
     });
     modal.querySelector('#fg_blk_mode_global')?.addEventListener('click', () => {
       cfg.blockScopeMode = 'global';
       blockedSelIds.clear();
+      blockedSelWorks.clear();
       saveCfg();
       updatePanelUI();
+      renderWorkChips(false);
     });
     modal.querySelector('#fg_clear_blocks_card').addEventListener('click', () => {
       const curIds = getTargetBlockedIds();
@@ -8131,8 +8247,10 @@ import {
       setTargetBlockedWorks([]);
       blockedBatchMode = false;
       blockedSelIds.clear();
+      blockedSelWorks.clear();
       saveCfg();
       applyQuickFilterUpdate('清空当前排除列表', { canNarrowInMemory: false });
+      renderWorkChips(false);
     });
 
     // 批量撤销
@@ -8153,8 +8271,11 @@ import {
       }
       activeSelIds.clear();
       blockedSelIds.clear();
+      blockedSelWorks.clear();
+      workDirSelTags.clear();
       saveCfg();
       applyQuickFilterUpdate(`撤销：${snap.desc}`, { canNarrowInMemory: false });
+      renderWorkChips(false);
       showToast(`↩ 已撤销：${snap.desc}`);
     });
 
@@ -8227,6 +8348,30 @@ import {
       saveCfg();
       applyQuickFilterUpdate(`批量屏蔽 ${blkAdded} 人${pinRemoved ? ` / 移出手动 ${pinRemoved} 人` : ''}`, { canNarrowInMemory: true });
     });
+    modal.querySelector('#fg_active_blk_works_sel')?.addEventListener('click', () => {
+      const { workTagList, selItems, totalWorkChars } = collectSelectedActiveWorks();
+      if (workTagList.length === 0) return;
+      const scNow = getActiveCardScope();
+      const scopeTag = (cfg.blockScopeMode !== 'global' && scNow.isCard) ? `[${scNow.label}]` : '[全局]';
+      snapshotBatchUndo(`${scopeTag}批量排除作品 ${workTagList.length} 部`);
+      addBlockedWorkTags(workTagList);
+      let pinRemoved = 0;
+      for (const item of selItems) {
+        if (!item.pinned) continue;
+        const cid = item.cid || recordIds[item.idx];
+        if (!cid) continue;
+        if (cfg.pinnedIds.includes(cid)) {
+          cfg.pinnedIds = cfg.pinnedIds.filter((x) => x !== cid);
+          pinRemoved++;
+        }
+      }
+      activeSelIds.clear();
+      activeBatchMode = false;
+      saveCfg();
+      applyQuickFilterUpdate(`${scopeTag}批量排除作品 ${workTagList.length} 部${pinRemoved ? ` / 移出手动 ${pinRemoved} 人` : ''}`, { canNarrowInMemory: true });
+      renderWorkChips(false);
+      showToast(`🚫 ${scopeTag}已批量排除 ${workTagList.length} 部作品${totalWorkChars ? `（全库共 ${totalWorkChars} 人）` : ''}${pinRemoved ? `，移出手动 ${pinRemoved} 人` : ''}`);
+    });
     modal.querySelector('#fg_active_keep_sel').addEventListener('click', () => {
       const keepSet = new Set(activeSelIds);
       const toDrop = lastMatched.filter((m) => !keepSet.has(m.cid || recordIds[m.idx]));
@@ -8247,15 +8392,70 @@ import {
       applyQuickFilterUpdate(`只留 ${keepSet.size} 人，批量屏蔽 ${toDrop.length} 人`, { canNarrowInMemory: true });
     });
 
+    // 全作品目录页批量排除 / 恢复作品
+    modal.querySelector('#fg_work_batch_btn')?.addEventListener('click', () => {
+      workDirBatchMode = !workDirBatchMode;
+      workDirSelTags.clear();
+      renderWorkChips(false);
+    });
+    modal.querySelector('#fg_work_batch_done')?.addEventListener('click', () => {
+      workDirBatchMode = false;
+      workDirSelTags.clear();
+      renderWorkChips(false);
+    });
+    modal.querySelector('#fg_work_sel_page')?.addEventListener('click', () => {
+      const btn = modal.querySelector('#fg_work_sel_page');
+      const raw = btn ? (btn.getAttribute('data-page-wtags') || '') : '';
+      const pageWtags = raw ? raw.split('\n').filter(Boolean) : [];
+      if (pageWtags.length === 0) return;
+      const allSel = pageWtags.every((wt) => workDirSelTags.has(wt));
+      if (allSel) pageWtags.forEach((wt) => workDirSelTags.delete(wt));
+      else pageWtags.forEach((wt) => workDirSelTags.add(wt));
+      renderWorkChips(false);
+    });
+    modal.querySelector('#fg_work_blk_sel')?.addEventListener('click', () => {
+      const wtags = Array.from(workDirSelTags).filter((wt) => wt && wt !== '__unknown__');
+      if (wtags.length === 0) return;
+      const scNow = getActiveCardScope();
+      const scopeTag = (cfg.blockScopeMode !== 'global' && scNow.isCard) ? `[${scNow.label}]` : '[全局]';
+      let totalChars = 0;
+      for (const wt of wtags) {
+        const wo = workByTag.get(wt);
+        totalChars += (wo && wo.count) ? wo.count : 0;
+      }
+      snapshotBatchUndo(`${scopeTag}批量排除作品 ${wtags.length} 部`);
+      addBlockedWorkTags(wtags);
+      workDirSelTags.clear();
+      workDirBatchMode = false;
+      saveCfg();
+      applyQuickFilterUpdate(`${scopeTag}批量排除作品 ${wtags.length} 部`, { canNarrowInMemory: true });
+      renderWorkChips(false);
+      showToast(`🚫 ${scopeTag}已批量排除 ${wtags.length} 部作品${totalChars ? `（全库共 ${totalChars} 人）` : ''}`);
+    });
+    modal.querySelector('#fg_work_unblk_sel')?.addEventListener('click', () => {
+      const effBlkSet = new Set(getEffectiveBlockedWorks());
+      const toRestore = Array.from(workDirSelTags).filter((wt) => effBlkSet.has(wt));
+      if (toRestore.length === 0) return;
+      snapshotBatchUndo(`批量恢复作品 ${toRestore.length} 部`);
+      removeBlockedWorkTags(toRestore, true);
+      workDirSelTags.clear();
+      saveCfg();
+      applyQuickFilterUpdate(`批量恢复作品 ${toRestore.length} 部`, { canNarrowInMemory: false });
+      renderWorkChips(false);
+      showToast(`↺ 已批量恢复 ${toRestore.length} 部作品`);
+    });
+
     // 屏蔽名单区批量恢复 + 本楼命中一键恢复/选中
     modal.querySelector('#fg_blk_batch_btn').addEventListener('click', () => {
       blockedBatchMode = !blockedBatchMode;
       blockedSelIds.clear();
+      blockedSelWorks.clear();
       updatePanelUI();
     });
     modal.querySelector('#fg_blk_batch_done').addEventListener('click', () => {
       blockedBatchMode = false;
       blockedSelIds.clear();
+      blockedSelWorks.clear();
       updatePanelUI();
     });
     modal.querySelector('#fg_blk_floor_btn').addEventListener('click', () => {
@@ -8284,26 +8484,45 @@ import {
       updatePanelUI();
     });
     modal.querySelector('#fg_blk_sel_vis').addEventListener('click', () => {
-      const visAttr = modal.querySelector('#fg_blk_sel_vis').getAttribute('data-vis-ids') || '';
+      const btn = modal.querySelector('#fg_blk_sel_vis');
+      const visAttr = btn.getAttribute('data-vis-ids') || '';
+      const visWorkAttr = btn.getAttribute('data-vis-works') || '';
       const visIds = visAttr ? visAttr.split('\n').filter(Boolean) : [];
-      if (visIds.length === 0) return;
-      const allSel = visIds.every((c) => blockedSelIds.has(c));
-      if (allSel) visIds.forEach((c) => blockedSelIds.delete(c));
-      else visIds.forEach((c) => blockedSelIds.add(c));
+      const visWorks = visWorkAttr ? visWorkAttr.split('\n').filter(Boolean) : [];
+      if (visIds.length === 0 && visWorks.length === 0) return;
+      const allSel = visIds.every((c) => blockedSelIds.has(c)) && visWorks.every((w) => blockedSelWorks.has(w));
+      if (allSel) {
+        visIds.forEach((c) => blockedSelIds.delete(c));
+        visWorks.forEach((w) => blockedSelWorks.delete(w));
+      } else {
+        visIds.forEach((c) => blockedSelIds.add(c));
+        visWorks.forEach((w) => blockedSelWorks.add(w));
+      }
       updatePanelUI();
     });
     modal.querySelector('#fg_blk_restore_sel').addEventListener('click', () => {
       const curList = getTargetBlockedIds();
+      const curWorks = getTargetBlockedWorks();
       const toRestore = curList.filter((c) => blockedSelIds.has(c));
-      if (toRestore.length === 0) return;
-      snapshotBatchUndo(`批量恢复 ${toRestore.length} 人`);
+      const toRestoreWorks = curWorks.filter((w) => blockedSelWorks.has(w));
+      if (toRestore.length === 0 && toRestoreWorks.length === 0) return;
+      const descParts = [];
+      if (toRestore.length > 0) descParts.push(`${toRestore.length} 人`);
+      if (toRestoreWorks.length > 0) descParts.push(`${toRestoreWorks.length} 部作品`);
+      const desc = `批量恢复 ${descParts.join('、')}`;
+      snapshotBatchUndo(desc);
       const rSet = new Set(toRestore);
+      const rwSet = new Set(toRestoreWorks);
       const nextList = curList.filter((c) => !rSet.has(c));
+      const nextWorks = curWorks.filter((w) => !rwSet.has(w));
       setTargetBlockedIds(nextList);
+      setTargetBlockedWorks(nextWorks);
       blockedSelIds.clear();
-      if (nextList.length === 0) blockedBatchMode = false;
+      blockedSelWorks.clear();
+      if (nextList.length === 0 && nextWorks.length === 0) blockedBatchMode = false;
       saveCfg();
-      applyQuickFilterUpdate(`批量恢复 ${toRestore.length} 人`, { canNarrowInMemory: false });
+      applyQuickFilterUpdate(desc, { canNarrowInMemory: false });
+      renderWorkChips(false);
     });
 
     modal.querySelector('#fg_scope_clear').addEventListener('click', () => {
@@ -8387,8 +8606,8 @@ import {
     modal.querySelector('#fg_clear_blocks').addEventListener('click', () => {
       const curIds = getTargetBlockedIds();
       const curWorks = getTargetBlockedWorks();
-      if (curIds.length > 0 || curWorks.length > 0) snapshotBatchUndo(`清空当前排除(${curIds.length}人)`);
-      setTargetBlockedIds([]); setTargetBlockedWorks([]); blockedBatchMode = false; blockedSelIds.clear(); saveCfg(); applyQuickFilterUpdate('清空当前排除', { canNarrowInMemory: false });
+      if (curIds.length > 0 || curWorks.length > 0) snapshotBatchUndo(`清空当前排除(${curIds.length}人/${curWorks.length}作)`);
+      setTargetBlockedIds([]); setTargetBlockedWorks([]); blockedBatchMode = false; blockedSelIds.clear(); blockedSelWorks.clear(); saveCfg(); applyQuickFilterUpdate('清空当前排除', { canNarrowInMemory: false }); renderWorkChips(false);
     });
 
     modal.querySelector('#fg_test_run').addEventListener('click', () => {
@@ -8690,7 +8909,7 @@ import {
       const eraEl = modal.querySelector('#fg_work_era'); if (eraEl) eraEl.value = 'all';
       resetCharTraitControls();
       syncWorksViewMode();
-      lastMatched = []; lastMatchedOutfits = []; lastBlockedFloorHits = []; lastBatchUndo = null; activeBatchMode = false; blockedBatchMode = false; activeSelIds.clear(); blockedSelIds.clear(); lastSyncSig = ''; cfg.pinnedIds = []; cfg.scopeWorks = []; cfg.cardScopeWorks = {};
+      lastMatched = []; lastMatchedOutfits = []; lastBlockedFloorHits = []; lastBatchUndo = null; activeBatchMode = false; blockedBatchMode = false; workDirBatchMode = false; activeSelIds.clear(); blockedSelIds.clear(); blockedSelWorks.clear(); workDirSelTags.clear(); lastSyncSig = ''; cfg.pinnedIds = []; cfg.scopeWorks = []; cfg.cardScopeWorks = {};
       saveCfg();
       // 若仍保留了 DIY 自建角色，buildIndex 会自动为其重建完整索引；否则干净归零
       chatSessionEpoch++;
@@ -8968,6 +9187,12 @@ import {
         }
         const wt = card.getAttribute('data-wtag');
         if (!wt) return;
+        if (workDirBatchMode) {
+          if (workDirSelTags.has(wt)) workDirSelTags.delete(wt);
+          else workDirSelTags.add(wt);
+          renderWorkChips(false);
+          return;
+        }
         selectedWorkTag = wt; selectedFacetIdx = 0; selectedFacetGroup = 'all'; expandedPersonaKeys.clear();
         worksViewMode = 'chars';
         charPage = 1;
@@ -8980,27 +9205,72 @@ import {
     }
 
     const slice = displayItems.slice((workPage - 1) * WORK_PAGE_SIZE, workPage * WORK_PAGE_SIZE);
+    const effBlkWorksNow = getEffectiveBlockedWorks();
+    const blkWorkSet = new Set(effBlkWorksNow);
+    const pageWtags = slice.filter((it) => it.type !== 'franchise' && it.w && it.w.wtag).map((it) => it.w.wtag);
+
+    const workBatchBtn = modal.querySelector('#fg_work_batch_btn');
+    const workBatchBar = modal.querySelector('#fg_work_batch_bar');
+    if (workBatchBtn) {
+      workBatchBtn.style.display = worksList.length > 0 ? 'inline-block' : 'none';
+      workBatchBtn.textContent = workDirBatchMode ? '退出批量' : '批量排除';
+      workBatchBtn.className = workDirBatchMode ? 'fg-btn sm green' : 'fg-btn sm sec';
+    }
+    if (workBatchBar) {
+      workBatchBar.style.display = workDirBatchMode ? 'flex' : 'none';
+      if (workDirBatchMode) {
+        const modeTag = isWritingCardScope() ? '本卡' : '全局';
+        const selPageBtn = modal.querySelector('#fg_work_sel_page');
+        const blkWorkSelBtn = modal.querySelector('#fg_work_blk_sel');
+        const unblkWorkSelBtn = modal.querySelector('#fg_work_unblk_sel');
+        const pageSelCnt = pageWtags.filter((wt) => workDirSelTags.has(wt)).length;
+        const pageAllSel = pageWtags.length > 0 && pageSelCnt === pageWtags.length;
+        const pagePartSel = pageSelCnt > 0 && !pageAllSel;
+        if (selPageBtn) {
+          selPageBtn.setAttribute('data-page-wtags', pageWtags.join('\n'));
+          selPageBtn.disabled = pageWtags.length === 0;
+          selPageBtn.className = pageAllSel ? 'fg-btn sm green' : (pagePartSel ? 'fg-btn sm partial-sel' : 'fg-btn sm sec');
+          selPageBtn.textContent = pageAllSel
+            ? `☑ 本页已全选 (${pageSelCnt}/${pageWtags.length})`
+            : (pagePartSel ? `▣ 本页已选 (${pageSelCnt}/${pageWtags.length})` : `☐ 全选本页 (0/${pageWtags.length})`);
+        }
+        const totalSelW = workDirSelTags.size;
+        const selAlreadyBlkCnt = Array.from(workDirSelTags).filter((wt) => blkWorkSet.has(wt)).length;
+        if (blkWorkSelBtn) {
+          blkWorkSelBtn.disabled = totalSelW === 0;
+          blkWorkSelBtn.textContent = `🚫 ${modeTag}排所选作品 (${totalSelW}部)`;
+        }
+        if (unblkWorkSelBtn) {
+          unblkWorkSelBtn.style.display = selAlreadyBlkCnt > 0 ? 'inline-block' : 'none';
+          unblkWorkSelBtn.disabled = selAlreadyBlkCnt === 0;
+          unblkWorkSelBtn.textContent = `↺ 恢复所选作品 (${selAlreadyBlkCnt}部)`;
+        }
+      }
+    }
+
     if (slice.length === 0) {
       box.innerHTML = '<div class="fg-muted" style="grid-column:1/-1;padding:12px 0;text-align:center;">没有匹配的作品</div>';
     } else {
       const effScList = getEffectiveScopeWorks();
       const scopeSet = effScList.length > 0 ? new Set(effScList) : null;
-      const blkWorkSet = new Set(getEffectiveBlockedWorks());
       const htmlParts = new Array(slice.length);
       for (let i = 0; i < slice.length; i++) {
         const item = slice[i];
         if (item.type === 'franchise') {
           const g = item.g;
           const metaStr = `${g.works.length}部作品${g.maxYear ? ` · 至${g.maxYear}` : ''}`;
-          htmlParts[i] = `<button type="button" class="fg-work-card fg-franchise-card" data-franchise="${escapeHtml(g.id)}" title="${escapeHtml(`${g.label} · 点击展开 ${g.works.length} 部小作品`)}"><div class="fg-wc-name"><span class="fg-franchise-tag">系列</span>${escapeHtml(g.label)}</div><div class="fg-wc-meta"><span class="fg-wc-yr">${escapeHtml(metaStr)}</span><span class="fg-wc-cnt">${g.totalChars}人 ›</span></div></button>`;
+          htmlParts[i] = `<button type="button" class="fg-work-card fg-franchise-card" data-franchise="${escapeHtml(g.id)}" title="${escapeHtml(`${g.label} · 点击展开 ${g.works.length} 部小作品${workDirBatchMode ? '（展开后可批量勾选）' : ''}`)}"><div class="fg-wc-name"><span class="fg-franchise-tag">系列</span>${escapeHtml(g.label)}</div><div class="fg-wc-meta"><span class="fg-wc-yr">${escapeHtml(metaStr)}</span><span class="fg-wc-cnt">${g.totalChars}人 ›</span></div></button>`;
         } else {
           const w = item.w;
           const isScoped = scopeSet ? scopeSet.has(w.wtag) : false;
           const isWorkBlk = blkWorkSet.has(w.wtag);
+          const isBatchSel = workDirBatchMode && workDirSelTags.has(w.wtag);
           const origShort = (w.origLabel && w.origLabel.toLowerCase() !== w.cnLabel.toLowerCase()) ? w.origLabel : (w.sub || '').split('/')[0].trim();
           const badgeText = w.year ? `${w.year} · ${origShort}` : origShort;
-          const titleAttr = escapeHtml(`${w.cnLabel} (${w.wtag}) · ${w.sub}${w.year ? ` · ${w.year}年` : ''}${isWorkBlk ? ' [已排除]' : ''}`);
-          htmlParts[i] = `<button type="button" class="fg-work-card${selectedWorkTag === w.wtag ? ' sel' : ''}" data-wtag="${escapeHtml(w.wtag)}" title="${titleAttr}"><div class="fg-wc-name">${isWorkBlk ? '🚫 ' : (isScoped ? '🎯 ' : '')}${escapeHtml(w.cnLabel)}</div><div class="fg-wc-meta"><span class="fg-wc-yr">${escapeHtml(badgeText)}</span><span class="fg-wc-cnt">${w.count}人</span></div></button>`;
+          const titleAttr = escapeHtml(`${w.cnLabel} (${w.wtag}) · ${w.sub}${w.year ? ` · ${w.year}年` : ''}${isWorkBlk ? ' [已排除]' : ''}${workDirBatchMode ? ' · 点击勾选/取消勾选' : ''}`);
+          const cls = `fg-work-card${workDirBatchMode ? (isBatchSel ? ' batch-sel' : '') : (selectedWorkTag === w.wtag ? ' sel' : '')}`;
+          const batchMark = workDirBatchMode ? (isBatchSel ? '☑ ' : '☐ ') : '';
+          htmlParts[i] = `<button type="button" class="${cls}" data-wtag="${escapeHtml(w.wtag)}" title="${titleAttr}"><div class="fg-wc-name">${batchMark}${isWorkBlk ? '🚫 ' : (isScoped ? '🎯 ' : '')}${escapeHtml(w.cnLabel)}</div><div class="fg-wc-meta"><span class="fg-wc-yr">${escapeHtml(badgeText)}</span><span class="fg-wc-cnt">${w.count}人</span></div></button>`;
         }
       }
       box.innerHTML = htmlParts.join('');
@@ -9540,8 +9810,14 @@ import {
     const curTargetBlocked = getTargetBlockedIds();
     const curTargetBlockedWorks = getTargetBlockedWorks();
     const validBlockedCids = new Set(curTargetBlocked);
+    const validBlockedWorks = new Set(curTargetBlockedWorks);
     for (const c of Array.from(blockedSelIds)) { if (!validBlockedCids.has(c)) blockedSelIds.delete(c); }
-    if (curTargetBlocked.length === 0) { blockedBatchMode = false; blockedSelIds.clear(); }
+    for (const w of Array.from(blockedSelWorks)) { if (!validBlockedWorks.has(w)) blockedSelWorks.delete(w); }
+    if (curTargetBlocked.length === 0 && curTargetBlockedWorks.length === 0) {
+      blockedBatchMode = false;
+      blockedSelIds.clear();
+      blockedSelWorks.clear();
+    }
 
     const scForAct = getActiveCardScope();
     const modeShortLabel = (cfg.blockScopeMode !== 'global' && scForAct.isCard) ? '本卡' : '全局';
@@ -9568,7 +9844,9 @@ import {
         const selAllBtn = modal.querySelector('#fg_active_sel_all');
         const selStrayBtn = modal.querySelector('#fg_active_sel_stray');
         const blkSelBtn = modal.querySelector('#fg_active_blk_sel');
+        const blkWorksSelBtn = modal.querySelector('#fg_active_blk_works_sel');
         const keepSelBtn = modal.querySelector('#fg_active_keep_sel');
+        const { workTagList: selWorkTags, totalWorkChars: selWorkChars, partialWorksCount } = collectSelectedActiveWorks();
         const hasCoreMulti = activeWorkGroups.some((g) => g.items.length >= 2 || g.hasPin || g.isScoped);
         const strayPool = hasCoreMulti
           ? activeWorkGroups.filter((g) => g.items.length === 1 && !g.hasPin && !g.isScoped).flatMap((g) => g.items)
@@ -9601,11 +9879,29 @@ import {
         }
         if (blkSelBtn) {
           blkSelBtn.disabled = selCount === 0;
-          blkSelBtn.textContent = `${modeShortLabel}排除所选 (${selCount})`;
+          blkSelBtn.textContent = `${modeShortLabel}排除角色 (${selCount})`;
+          blkSelBtn.title = `仅在${modeShortLabel}排除勾选的这 ${selCount} 名角色，不影响同作品未出场的其他角色`;
+        }
+        if (blkWorksSelBtn) {
+          const wCnt = selWorkTags.length;
+          blkWorksSelBtn.disabled = wCnt === 0;
+          blkWorksSelBtn.textContent = `${modeShortLabel}排整作 (${wCnt}部)`;
+          if (wCnt > 0) {
+            const previewNames = selWorkTags.slice(0, 6).map((wt) => {
+              const wo = workByTag.get(wt);
+              return `《${(wo && wo.cnLabel) || wt}》`;
+            }).join('、');
+            const moreTxt = wCnt > 6 ? ` 等共 ${wCnt} 部` : '';
+            const partialTip = partialWorksCount > 0 ? `（含 ${partialWorksCount} 部仅部分勾选的作品，也将整部排除）` : '';
+            blkWorksSelBtn.title = `在${modeShortLabel}批量排除整部作品：${previewNames}${moreTxt}${selWorkChars ? `（全库共 ${selWorkChars} 人，含未出场角色）` : ''}${partialTip}；支持一键撤销`;
+          } else {
+            blkWorksSelBtn.title = `先勾选要排除的作品或角色，再点击批量排除整部作品（含未出场角色）`;
+          }
         }
         if (keepSelBtn) {
           keepSelBtn.disabled = selCount === 0 || dropCount === 0;
-          keepSelBtn.textContent = dropCount > 0 && selCount > 0 ? `只留所选 (${selCount}，${modeShortLabel}排其余${dropCount})` : `只留所选 (${selCount})`;
+          keepSelBtn.textContent = dropCount > 0 && selCount > 0 ? `只留所选 (${selCount}，${modeShortLabel}排其余${dropCount}人)` : `只留所选 (${selCount})`;
+          keepSelBtn.title = `仅保留已勾选的 ${selCount} 人，将其余 ${dropCount} 名未勾选角色加入${modeShortLabel}单人排除名单`;
         }
       }
     }
@@ -9904,11 +10200,13 @@ import {
             const sTxt = topDoc.createElement('span');
             sTxt.textContent = `🔍 其余单人零散命中（${strayItems.length} 人 / ${strayGroups.length} 部作品 · 点击角色名可核对作品与人设）`;
             sBar.appendChild(sTxt);
+            const strayActWrap = topDoc.createElement('div');
+            strayActWrap.style.cssText = 'display:flex;flex-wrap:wrap;gap:5px;align-items:center;';
             const clearStrayBtn = topDoc.createElement('button');
             clearStrayBtn.type = 'button';
             clearStrayBtn.className = 'fg-btn xs warn-soft';
-            clearStrayBtn.textContent = `🧹 ${modeShortLabel}一键排除这 ${strayItems.length} 个零散角色`;
-            clearStrayBtn.title = `仅在${modeShortLabel}排除下方这 ${strayItems.length} 个单人误触角色，上方主力作品（含已出场与未出场角色）不受任何影响！`;
+            clearStrayBtn.textContent = `🧹 ${modeShortLabel}仅排这 ${strayItems.length} 人`;
+            clearStrayBtn.title = `仅在${modeShortLabel}排除下方这 ${strayItems.length} 个单人误触角色，上方主力作品及未出场角色不受影响`;
             clearStrayBtn.addEventListener('click', () => {
               snapshotBatchUndo(`${scopeBracketTag}排除零散误触 ${strayItems.length} 人`);
               for (const m of strayItems) {
@@ -9919,7 +10217,26 @@ import {
               saveCfg();
               applyQuickFilterUpdate(`${scopeBracketTag}一键排除零散角色 ${strayItems.length} 人`, { canNarrowInMemory: true });
             });
-            sBar.appendChild(clearStrayBtn);
+            strayActWrap.appendChild(clearStrayBtn);
+            const strayWorkTags = Array.from(new Set(strayGroups.map((g) => g.wtag).filter((wt) => wt && wt !== '__unknown__')));
+            if (strayWorkTags.length > 0) {
+              const clearStrayWorksBtn = topDoc.createElement('button');
+              clearStrayWorksBtn.type = 'button';
+              clearStrayWorksBtn.className = 'fg-btn xs work-danger';
+              clearStrayWorksBtn.textContent = `🚫 ${modeShortLabel}排这 ${strayWorkTags.length} 部零散作品`;
+              clearStrayWorksBtn.title = `在${modeShortLabel}将下方这 ${strayWorkTags.length} 部单人零散命中作品整部加入排除名单（含未出场角色），上方主力作品不受影响；支持一键撤销`;
+              clearStrayWorksBtn.addEventListener('click', () => {
+                snapshotBatchUndo(`${scopeBracketTag}批量排除零散作品 ${strayWorkTags.length} 部`);
+                addBlockedWorkTags(strayWorkTags);
+                if (activeDetail) activeDetail.removeAttribute('data-idx');
+                saveCfg();
+                applyQuickFilterUpdate(`${scopeBracketTag}一键排除零散作品 ${strayWorkTags.length} 部`, { canNarrowInMemory: true });
+                renderWorkChips(false);
+                showToast(`🚫 ${scopeBracketTag}已批量排除 ${strayWorkTags.length} 部零散作品`);
+              });
+              strayActWrap.appendChild(clearStrayWorksBtn);
+            }
+            sBar.appendChild(strayActWrap);
             chips.appendChild(sBar);
           }
 
@@ -10033,6 +10350,8 @@ import {
           : `当前未打开具体角色卡，默认操作 🌐 全局排除表（进入任意角色卡聊天后将自动切换为按角色卡独立排除）`);
     }
 
+    const bq = (blkSearchInput && blkSearchInput.value ? blkSearchInput.value : '').trim().toLowerCase();
+    const visibleBlockedWorks = [];
     if (blkWorkChips) {
       if (curTargetBlockedWorks.length === 0) {
         blkWorkChips.style.display = 'none';
@@ -10043,23 +10362,43 @@ import {
         for (const wt of curTargetBlockedWorks) {
           const wo = workByTag.get(wt);
           const wLabel = (wo && wo.cnLabel) || wt;
+          if (bq && !wLabel.toLowerCase().includes(bq) && !wt.toLowerCase().includes(bq)) {
+            continue;
+          }
+          visibleBlockedWorks.push(wt);
+          const isSelWork = blockedBatchMode && blockedSelWorks.has(wt);
           const wChip = topDoc.createElement('span');
-          wChip.className = 'fg-chip blk';
+          wChip.className = 'fg-chip blk' + (blockedBatchMode ? ' selectable' : '') + (isSelWork ? ' sel' : '');
           wChip.style.cursor = 'pointer';
-          wChip.title = `点击恢复整部作品「${wLabel}」的自动触发`;
-          wChip.textContent = `🚫 [整作排除] ${wLabel} ↺`;
-          wChip.addEventListener('click', () => {
-            snapshotBatchUndo(`恢复作品 ${wLabel}`);
-            setTargetBlockedWorks(curTargetBlockedWorks.filter((x) => x !== wt));
-            saveCfg();
-            applyQuickFilterUpdate(`恢复作品 ${wLabel}`, { canNarrowInMemory: false });
-          });
+          if (blockedBatchMode) {
+            wChip.title = `点击勾选 / 取消勾选整部作品「${wLabel}」`;
+            wChip.textContent = `${isSelWork ? '☑ ' : '☐ '}🚫 [整作排除] ${wLabel}`;
+            wChip.addEventListener('click', () => {
+              if (blockedSelWorks.has(wt)) blockedSelWorks.delete(wt);
+              else blockedSelWorks.add(wt);
+              updatePanelUI();
+            });
+          } else {
+            wChip.title = `点击恢复整部作品「${wLabel}」的自动触发`;
+            wChip.textContent = `🚫 [整作排除] ${wLabel} ↺`;
+            wChip.addEventListener('click', () => {
+              snapshotBatchUndo(`恢复作品 ${wLabel}`);
+              setTargetBlockedWorks(curTargetBlockedWorks.filter((x) => x !== wt));
+              saveCfg();
+              applyQuickFilterUpdate(`恢复作品 ${wLabel}`, { canNarrowInMemory: false });
+              renderWorkChips(false);
+            });
+          }
           blkWorkChips.appendChild(wChip);
+        }
+        if (visibleBlockedWorks.length === 0) {
+          blkWorkChips.style.display = 'none';
         }
       }
     }
 
     const hasBlocks = curTargetBlocked.length > 0 || curTargetBlockedWorks.length > 0;
+    const totalBlockCount = curTargetBlocked.length + curTargetBlockedWorks.length;
     const floorHitMap = new Map();
     for (const fh of lastBlockedFloorHits) {
       if (validBlockedCids.has(fh.cid)) floorHitMap.set(fh.cid, fh);
@@ -10072,7 +10411,7 @@ import {
     if (clearBlkBtn) clearBlkBtn.style.display = hasBlocks ? 'inline-block' : 'none';
     if (clearBlkCard) clearBlkCard.style.display = hasBlocks ? 'inline-block' : 'none';
     if (blkBatchBtn) {
-      blkBatchBtn.style.display = (curTargetBlocked.length >= 2 || blockedBatchMode) ? 'inline-block' : 'none';
+      blkBatchBtn.style.display = (totalBlockCount >= 2 || blockedBatchMode) ? 'inline-block' : 'none';
       blkBatchBtn.textContent = blockedBatchMode ? '退出批量' : '批量恢复';
       blkBatchBtn.className = blockedBatchMode ? 'fg-btn sm green' : 'fg-btn sm sec';
     }
@@ -10080,14 +10419,13 @@ import {
       blkFloorBtn.style.display = floorHitCount > 0 ? 'inline-block' : 'none';
       blkFloorBtn.textContent = blockedBatchMode ? `选中本楼拦截 (${floorHitCount})` : `恢复本楼拦截 (${floorHitCount})`;
     }
-    if (blkSearchRow) blkSearchRow.style.display = (curTargetBlocked.length >= 2 || blockedBatchMode) ? 'flex' : 'none';
+    if (blkSearchRow) blkSearchRow.style.display = (totalBlockCount >= 2 || blockedBatchMode) ? 'flex' : 'none';
 
     const visibleBlockedIds = [];
     if (blkChips) {
       if (curTargetBlocked.length === 0) {
-        blkChips.innerHTML = `<span class="fg-muted">${curTargetBlockedWorks.length > 0 ? '暂无单独排除的角色（上方已列出整部排除的作品）' : `暂无${isCardView ? '本角色卡专属' : '全局'}排除角色（可在命中胶囊点 ×，或随时去「作品 → 角色列表」提前点「🚫 排除」）`}</span>`;
+        blkChips.innerHTML = `<span class="fg-muted">${curTargetBlockedWorks.length > 0 ? (visibleBlockedWorks.length > 0 ? '暂无单独排除的角色（上方已列出整部排除的作品）' : '当前排除名单里没有匹配该关键词的作品') : `暂无${isCardView ? '本角色卡专属' : '全局'}排除角色（可在命中胶囊点 ×，或随时去「作品 → 角色列表」提前点「🚫 排除」）`}</span>`;
       } else {
-        const bq = (blkSearchInput && blkSearchInput.value ? blkSearchInput.value : '').trim().toLowerCase();
         blkChips.innerHTML = '';
         const orderedBlocked = [...curTargetBlocked].sort((a, b) => {
           const ha = floorHitMap.has(a) ? 0 : 1;
@@ -10138,16 +10476,18 @@ import {
     if (blkBatchBar) {
       blkBatchBar.style.display = blockedBatchMode ? 'flex' : 'none';
       if (blockedBatchMode) {
-        const visSelCnt = visibleBlockedIds.filter((c) => blockedSelIds.has(c)).length;
-        const visAllSel = visibleBlockedIds.length > 0 && visSelCnt === visibleBlockedIds.length;
+        const visTotal = visibleBlockedIds.length + visibleBlockedWorks.length;
+        const visSelCnt = visibleBlockedIds.filter((c) => blockedSelIds.has(c)).length + visibleBlockedWorks.filter((w) => blockedSelWorks.has(w)).length;
+        const visAllSel = visTotal > 0 && visSelCnt === visTotal;
         const visPartSel = visSelCnt > 0 && !visAllSel;
         if (blkSelVisBtn) {
           blkSelVisBtn.setAttribute('data-vis-ids', visibleBlockedIds.join('\n'));
-          blkSelVisBtn.disabled = visibleBlockedIds.length === 0;
+          blkSelVisBtn.setAttribute('data-vis-works', visibleBlockedWorks.join('\n'));
+          blkSelVisBtn.disabled = visTotal === 0;
           blkSelVisBtn.className = visAllSel ? 'fg-btn sm green' : (visPartSel ? 'fg-btn sm partial-sel' : 'fg-btn sm sec');
           blkSelVisBtn.textContent = visAllSel
-            ? `☑ 已全选筛选 (${visSelCnt}/${visibleBlockedIds.length})`
-            : (visPartSel ? `▣ 筛选已选 (${visSelCnt}/${visibleBlockedIds.length})` : `☐ 全选当前筛选 (0/${visibleBlockedIds.length})`);
+            ? `☑ 已全选筛选 (${visSelCnt}/${visTotal})`
+            : (visPartSel ? `▣ 筛选已选 (${visSelCnt}/${visTotal})` : `☐ 全选当前筛选 (0/${visTotal})`);
         }
         if (blkSelFloorBtn) {
           blkSelFloorBtn.style.display = floorHitCount > 0 ? 'inline-block' : 'none';
@@ -10160,9 +10500,13 @@ import {
             : (floorPartSel ? `▣ 本楼已选 (${floorSelCnt}/${floorHitCount})` : `☐ 勾选本楼拦截 (0/${floorHitCount})`);
         }
         if (blkRestoreSelBtn) {
-          const selN = blockedSelIds.size;
-          blkRestoreSelBtn.disabled = selN === 0;
-          blkRestoreSelBtn.textContent = `恢复所选 (${selN})`;
+          const selCharN = blockedSelIds.size;
+          const selWorkN = blockedSelWorks.size;
+          const selTotalN = selCharN + selWorkN;
+          blkRestoreSelBtn.disabled = selTotalN === 0;
+          if (selCharN > 0 && selWorkN > 0) blkRestoreSelBtn.textContent = `恢复所选 (${selCharN}人+${selWorkN}作)`;
+          else if (selWorkN > 0) blkRestoreSelBtn.textContent = `恢复所选 (${selWorkN}部作品)`;
+          else blkRestoreSelBtn.textContent = `恢复所选 (${selCharN})`;
         }
       }
     }
@@ -10223,8 +10567,11 @@ import {
         lastSyncSig = '';
         activeBatchMode = false;
         blockedBatchMode = false;
+        workDirBatchMode = false;
         activeSelIds.clear();
         blockedSelIds.clear();
+        blockedSelWorks.clear();
+        workDirSelTags.clear();
         scheduleSync(400, '切换聊天');
       });
     }
