@@ -6613,7 +6613,7 @@ import {
          v3.2 脚本在线自动更新（仿天意：顶栏微章 / 内联提示条 / 设置更新卡）
          ================================================================ */
       #${MODAL_ID} .fg-upd-chip {
-        display: inline-flex !important;
+        display: none !important;
         align-items: center;
         gap: 4px;
         padding: 3px 9px !important;
@@ -6625,6 +6625,9 @@ import {
         color: var(--fg-green-tx) !important;
         -webkit-text-fill-color: var(--fg-green-tx) !important;
         border: 1.5px solid var(--fg-green-bd) !important;
+      }
+      #${MODAL_ID} .fg-upd-chip.show {
+        display: inline-flex !important;
       }
       #${MODAL_ID} .fg-upd-chip.urgent {
         background-color: #fef2f2 !important;
@@ -6880,12 +6883,13 @@ import {
     const topChip = modal.querySelector('#fg_script_upd_chip');
     if (topChip) {
       if (badge > 0 && m) {
-        topChip.style.display = 'inline-flex';
-        topChip.className = badge === 2 ? 'fg-upd-chip urgent' : 'fg-upd-chip';
+        topChip.style.display = '';
+        topChip.className = badge === 2 ? 'fg-upd-chip show urgent' : 'fg-upd-chip show';
         topChip.textContent = badge === 2 ? `⚠ 需更新 v${m.latest}` : `⬆ 新版 v${m.latest}`;
         topChip.title = `发现新版本 v${m.latest}（当前 ${SCRIPT_VERSION}），点击查看并一键更新`;
       } else {
-        topChip.style.display = 'none';
+        topChip.style.display = '';
+        topChip.className = 'fg-upd-chip';
       }
     }
 
@@ -7056,7 +7060,7 @@ import {
             </div>
           </div>
           <div class="fg-hd-actions">
-            <button id="fg_script_upd_chip" class="fg-upd-chip" type="button" style="display:none;" title="发现新版本，点击前往更新">⬆ 新版</button>
+            <button id="fg_script_upd_chip" class="fg-upd-chip" type="button" title="发现新版本，点击前往更新">⬆ 新版</button>
             <button id="fg_script_upd_top_btn" class="fg-skin-toggle" type="button" title="检查 GitHub / jsDelivr 线上脚本最新版本">检查更新</button>
             <button id="fg_theme_quick" class="fg-skin-toggle" type="button" title="一键切换高清浅色 / 护眼深色夜间模式">☀️ 浅色</button>
             <button id="fg_power_quick" class="fg-skin-toggle" type="button" title="一键暂停或恢复自动绿灯扫描">● 运行中</button>

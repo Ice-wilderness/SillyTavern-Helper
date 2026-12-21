@@ -1,6 +1,6 @@
 import { defineScriptUpdateConfig } from '@util/script-updater';
 
-export const FANWORK_VERSION = '3.3.1';
+export const FANWORK_VERSION = '3.3.2';
 export const FANWORK_SCRIPT_BASE_NAME = '同人图鉴 · 绿灯动态联动';
 export const FANWORK_SCRIPT_NAME = `${FANWORK_SCRIPT_BASE_NAME} v${FANWORK_VERSION}`;
 export const FANWORK_SCRIPT_ID = '6a27a0d6-1a46-4517-96b2-6b2cd734e97a';
@@ -17,15 +17,13 @@ export const FANWORK_LEGACY_SCRIPT_IDS: readonly string[] = [
 /**
  * 嵌入到编译产物中的版本标识字符串（必须为字面量，确保 Terser 压缩后保持原样用于更新包完整性校验）
  */
-export const FANWORK_VERSION_MARKER = '__FANWORK_ATLAS_VERSION__:3.3.1__';
+export const FANWORK_VERSION_MARKER = '__FANWORK_ATLAS_VERSION__:3.3.2__';
 
 /**
  * 当前版本的发布说明（export-package.mjs 打包时会自动同步到 releases/同人图鉴/update.json）
  */
 export const FANWORK_RELEASE_NOTES: readonly string[] = [
-  '修复 v3.3.0 一键原地更新后因公共 API 遗留旧函数引用导致脚本启动报错、面板消失且底部按钮无法打开的问题',
-  '修复全作品目录页渲染批量排除按钮时引用未定义变量 worksList 的异常',
-  '优化在线更新成功提示：改用宿主 toastr 持久提示并在脚本重载后自动补发升级成功通知，避免卸载重载期间丢失提示',
+  '修复已是最新版本时顶栏「⬆ 新版」按钮因 CSS !important 优先级覆盖仍持续显示的样式问题',
 ];
 
 export const FANWORK_UPDATE_CONFIG = defineScriptUpdateConfig({
