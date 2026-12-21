@@ -1,16 +1,16 @@
 {
-  "latest": "1.1.1",
+  "latest": "1.1.2",
   "minSafe": "",
   "url": "https://github.com/Ice-wilderness/SillyTavern-Helper/tree/main/releases/%E5%A4%A9%E6%84%8F",
   "notes": [
-    "优化在线原地更新的跨重载通知机制：旧版脚本重载期间若提前销毁，新版启动后将自动通过宿主 toastr 补发升级成功提示",
-    "加固酒馆助手脚本树接口探测逻辑，兼容本地 TavernHelper 与顶层窗口挂载方式"
+    "移除酒馆扩展设置栏折叠面板，仅保留悬浮「天」字印章与「打开天意面板」快捷栏脚本按钮作为入口",
+    "同步更新天枢设置中的印章隐藏提示文案，补充按钮隐藏后的找回说明与控制台唤出方式"
   ],
   "notice": "",
   "announcementPath": "",
   "package": {
     "path": "releases/天意/天意-酒馆脚本（一键导入版）.json",
-    "size": 255224,
-    "sha256": "3eb691bba23e437f2d97ef94d87ff14107047cb66dbd6fdc99aa97bc21c0eba5"
+    "size": 251643,
+    "sha256": "d9675c740ba20fceb1770a437fe7d4941fba4168027f5728e4d6aa44dc2ae38e"
   }
 }

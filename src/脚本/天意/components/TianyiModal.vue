@@ -729,7 +729,7 @@
               <div class="setting-row">
                 <div>
                   <div class="setting-label">显示屏幕悬浮「天」字印章</div>
-                  <div class="setting-hint">关闭后仍可从酒馆顶部「扩展 → 天意 · 因果律外挂」或脚本按钮打开本面板</div>
+                  <div class="setting-hint">关闭后仍可从快捷栏「打开天意面板」脚本按钮打开本面板；若按钮也已隐藏，可在酒馆助手脚本卡片中重新勾选显示，或执行 <code>window.__tianyiPlugin__.openPanel()</code></div>
                 </div>
                 <label class="tiny-switch">
                   <input
