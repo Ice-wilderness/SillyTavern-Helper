@@ -25,6 +25,7 @@ export type {
   CheckUpdateResult,
   FetchLike,
   InstallScriptResult,
+  PendingUpgradeRecord,
   ScriptTreeApiLike,
   ScriptUpdateConfig,
   ScriptUpdateConfigInput,

@@ -362,6 +362,20 @@ export function scriptTreeContainsId(trees: ScriptTree[] | null | undefined, idS
 }
 
 export function resolveScriptTreeApi(): ScriptTreeApiLike | null {
+  const bindHost = (host: Record<string, unknown> | null | undefined): ScriptTreeApiLike | null => {
+    if (!host) return null;
+    if (typeof host.getScriptTrees !== 'function' || typeof host.updateScriptTreesWith !== 'function') {
+      return null;
+    }
+    const getTrees = (host.getScriptTrees as ScriptTreeApiLike['getTrees']).bind(host);
+    const updateTrees = (host.updateScriptTreesWith as ScriptTreeApiLike['updateTrees']).bind(host);
+    const getId =
+      typeof host.getScriptId === 'function'
+        ? () => String((host.getScriptId as () => string).call(host) || '')
+        : undefined;
+    return { getTrees, updateTrees, getId };
+  };
+
   if (typeof getScriptTrees === 'function' && typeof updateScriptTreesWith === 'function') {
     return {
       getTrees: opt => getScriptTrees(opt),
@@ -369,21 +383,32 @@ export function resolveScriptTreeApi(): ScriptTreeApiLike | null {
       getId: typeof getScriptId === 'function' ? () => getScriptId() : undefined,
     };
   }
-  const hostWin = (typeof window !== 'undefined' ? window.parent || window : null) as
-    | (Window & { TavernHelper?: Record<string, unknown> })
-    | null;
-  const th = hostWin?.TavernHelper;
-  if (
-    th &&
-    typeof th.getScriptTrees === 'function' &&
-    typeof th.updateScriptTreesWith === 'function'
-  ) {
-    return {
-      getTrees: opt => (th.getScriptTrees as ScriptTreeApiLike['getTrees'])(opt),
-      updateTrees: (updater, opt) => (th.updateScriptTreesWith as ScriptTreeApiLike['updateTrees'])(updater, opt),
-      getId: typeof th.getScriptId === 'function' ? () => String((th.getScriptId as () => string)() || '') : undefined,
-    };
+
+  if (typeof TavernHelper !== 'undefined') {
+    const localPair = bindHost(TavernHelper as unknown as Record<string, unknown>);
+    if (localPair) return localPair;
   }
+
+  if (typeof window !== 'undefined') {
+    const candidates: Array<Window | null> = [];
+    for (const w of [window.parent, window.top, window]) {
+      try {
+        if (w && !candidates.includes(w)) candidates.push(w);
+      } catch {
+        // 忽略跨源访问异常
+      }
+    }
+    for (const win of candidates) {
+      try {
+        const wRec = win as unknown as Record<string, unknown> & { TavernHelper?: Record<string, unknown> };
+        const pair = bindHost(wRec?.TavernHelper) || bindHost(wRec);
+        if (pair) return pair;
+      } catch {
+        // 忽略跨上下文访问异常
+      }
+    }
+  }
+
   return null;
 }
 

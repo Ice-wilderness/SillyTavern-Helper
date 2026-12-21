@@ -6829,7 +6829,14 @@ import {
     onOpenUpdatePanel: jumpToScriptUpdateSection,
     onStateChange: () => { renderScriptUpdateUI(); },
     toastAnnouncementOnManual: false,
-    notify: (level, message) => {
+    notify: (level, message, title) => {
+      try {
+        const t = topWin.toastr || (typeof toastr !== 'undefined' ? toastr : null);
+        if (t && typeof t[level] === 'function') {
+          t[level](message, title || '同人图鉴 · 版本更新');
+          return;
+        }
+      } catch {}
       if (level === 'success') {
         showToast(`✅ ${message}`);
       } else if (level === 'warning' || level === 'error') {
@@ -9212,7 +9219,7 @@ import {
     const workBatchBtn = modal.querySelector('#fg_work_batch_btn');
     const workBatchBar = modal.querySelector('#fg_work_batch_bar');
     if (workBatchBtn) {
-      workBatchBtn.style.display = worksList.length > 0 ? 'inline-block' : 'none';
+      workBatchBtn.style.display = (workCatalog.length > 0 || workDirBatchMode) ? 'inline-block' : 'none';
       workBatchBtn.textContent = workDirBatchMode ? '退出批量' : '批量排除';
       workBatchBtn.className = workDirBatchMode ? 'fg-btn sm green' : 'fg-btn sm sec';
     }
@@ -10676,8 +10683,8 @@ import {
   const atlasPublicApi = {
     version: SCRIPT_VERSION,
     versionMarker: SCRIPT_VERSION_MARKER,
-    checkForScriptUpdates,
-    applyOneClickScriptUpdate,
+    checkForScriptUpdates: (opts) => scriptUpdater.checkForUpdates(opts),
+    applyOneClickScriptUpdate: () => scriptUpdater.applyOneClickUpdate(),
     getStats: () => ({
       version: SCRIPT_VERSION,
       packVersion: (packMeta && packMeta.version) || '',

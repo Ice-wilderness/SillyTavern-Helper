@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { createTsModuleLoader } from '../../../scripts/lib/ts-loader.mjs';
 
@@ -193,4 +194,192 @@ test('构建产物与 releases/同人图鉴/update.json 的 SHA-256 完整一致
   const pkgObj = JSON.parse(pkgBytes.toString('utf8'));
   assert.equal(pkgObj.id, version.FANWORK_SCRIPT_ID);
   assert.equal(updater.extractContentVersion(pkgObj.content), version.FANWORK_VERSION);
+});
+
+test('一键导入版打包产物在沙盒中可正常启动、挂载 UI 并注册按钮事件与公共 API', async () => {
+  const pkgPath = path.resolve(rootDir, version.FANWORK_UPDATE_CONFIG.packagePath);
+  const pkgObj = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+
+  const noop = () => {};
+  const elementsById = new Map();
+  const createFakeEl = (tag = 'div') => {
+    const attrs = new Map();
+    const el = {
+      tagName: tag.toUpperCase(),
+      _id: '',
+      get id() {
+        return this._id;
+      },
+      set id(val) {
+        this._id = String(val || '');
+        if (this._id) elementsById.set(this._id, this);
+      },
+      className: '',
+      style: { setProperty: noop, removeProperty: noop },
+      dataset: {},
+      innerHTML: '',
+      textContent: '',
+      value: '',
+      checked: false,
+      disabled: false,
+      parentNode: null,
+      children: [],
+      appendChild(child) {
+        if (child && typeof child === 'object') {
+          child.parentNode = this;
+          this.children.push(child);
+        }
+        return child;
+      },
+      removeChild(child) {
+        if (child && child._id) elementsById.delete(child._id);
+        return child;
+      },
+      remove() {
+        if (this._id) elementsById.delete(this._id);
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k) {
+        return attrs.has(k) ? attrs.get(k) : '';
+      },
+      removeAttribute(k) {
+        attrs.delete(k);
+      },
+      hasAttribute(k) {
+        return attrs.has(k);
+      },
+      addEventListener: noop,
+      removeEventListener: noop,
+      closest: () => null,
+      focus: noop,
+      blur: noop,
+      click: noop,
+      scrollIntoView: noop,
+      querySelector: () => createFakeEl('div'),
+      querySelectorAll: () => [],
+      classList: { add: noop, remove: noop, toggle: noop, contains: () => false },
+    };
+    return el;
+  };
+
+  const fakeDoc = {
+    head: createFakeEl('head'),
+    body: createFakeEl('body'),
+    documentElement: createFakeEl('html'),
+    getElementById: id => elementsById.get(id) ?? null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: tag => createFakeEl(tag),
+    createDocumentFragment: () => createFakeEl('fragment'),
+    addEventListener: noop,
+    removeEventListener: noop,
+  };
+
+  let readyCb = null;
+  let pagehideCb = null;
+  const boundEvents = [];
+  const jq = arg => {
+    if (typeof arg === 'function') {
+      readyCb = arg;
+      return;
+    }
+    return {
+      on(ev, fn) {
+        if (ev === 'pagehide') pagehideCb = fn;
+      },
+      off: noop,
+    };
+  };
+
+  const timers = new Set();
+  const intervals = new Set();
+  const sandbox = {
+    console: { log: noop, info: noop, warn: noop, error: noop },
+    setTimeout: (fn, ms) => {
+      const id = setTimeout(() => {
+        timers.delete(id);
+        fn();
+      }, ms);
+      timers.add(id);
+      return id;
+    },
+    clearTimeout: id => {
+      timers.delete(id);
+      clearTimeout(id);
+    },
+    setInterval: (fn, ms) => {
+      const id = setInterval(fn, ms);
+      intervals.add(id);
+      return id;
+    },
+    clearInterval: id => {
+      intervals.delete(id);
+      clearInterval(id);
+    },
+    Promise,
+    Map,
+    Set,
+    URL,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    Uint32Array,
+    DataView,
+    ArrayBuffer,
+    Object,
+    Array,
+    RegExp,
+    Date,
+    Math,
+    JSON,
+    Error,
+    TypeError,
+    Number,
+    String,
+    Boolean,
+    performance: { now: () => 0 },
+    document: fakeDoc,
+    localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+    $: jq,
+    eventOn: (ev, fn) => {
+      boundEvents.push(ev);
+      return { stop: noop, fn };
+    },
+    tavern_events: {
+      MESSAGE_RECEIVED: 'MESSAGE_RECEIVED',
+      MESSAGE_SENT: 'MESSAGE_SENT',
+      MESSAGE_EDITED: 'MESSAGE_EDITED',
+      MESSAGE_SWIPED: 'MESSAGE_SWIPED',
+      MESSAGE_DELETED: 'MESSAGE_DELETED',
+      CHAT_CHANGED: 'CHAT_CHANGED',
+    },
+    getButtonEvent: name => `button:${name}`,
+    toastr: { info: noop, success: noop, warning: noop, error: noop },
+    addEventListener: noop,
+    removeEventListener: noop,
+  };
+  sandbox.window = sandbox;
+  sandbox.parent = sandbox;
+  sandbox.top = sandbox;
+  sandbox.globalThis = sandbox;
+
+  try {
+    vm.runInNewContext(pkgObj.content, sandbox, { filename: 'fanwork-atlas.bundle.js' });
+    assert.equal(typeof readyCb, 'function', '脚本必须注册 $(() => init()) 启动回调');
+    assert.equal(typeof pagehideCb, 'function', '脚本必须注册 pagehide 卸载清理回调');
+    assert.ok(sandbox.FanworkAtlasAPI, '脚本必须挂载 FanworkAtlasAPI');
+    assert.equal(sandbox.FanworkAtlasAPI.version, `v${version.FANWORK_VERSION}`);
+    assert.equal(typeof sandbox.FanworkAtlasAPI.checkForScriptUpdates, 'function');
+    assert.equal(typeof sandbox.FanworkAtlasAPI.applyOneClickScriptUpdate, 'function');
+
+    readyCb();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.ok(boundEvents.includes('button:图鉴绿灯'), '启动后必须绑定底部按钮「图鉴绿灯」点击事件');
+  } finally {
+    if (typeof pagehideCb === 'function') pagehideCb();
+    for (const id of timers) clearTimeout(id);
+    for (const id of intervals) clearInterval(id);
+  }
 });

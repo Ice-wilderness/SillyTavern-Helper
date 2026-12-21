@@ -408,7 +408,15 @@ export function createScriptUpdaterController(
 
       const { obj, version } = engine.validateUpdatedScriptJson(rawText, m.latest, config.version);
 
-      storeSnap = engine.writeUpdateNoticeStore({ ignoredVersion: '' });
+      storeSnap = engine.writeUpdateNoticeStore({
+        ignoredVersion: '',
+        pendingUpgrade: {
+          from: config.version,
+          to: version,
+          at: Date.now(),
+          notified: false,
+        },
+      });
       applyStatus = { kind: 'info', text: `校验通过，正在原地无损写入 v${version}…` };
       emit();
 
@@ -421,25 +429,35 @@ export function createScriptUpdaterController(
 
       const installRes = await engine.installUpdatedScriptObject(obj, rawText, version, installOptions);
       if (installRes.mode === 'inplace') {
+        storeSnap = engine.writeUpdateNoticeStore({
+          pendingUpgrade: {
+            from: config.version,
+            to: version,
+            at: Date.now(),
+            notified: true,
+          },
+        });
         const okMsg = messages.inplaceSuccessText
           ? messages.inplaceSuccessText(version)
           : `已无损升级到 v${version}！酒馆助手将自动重载（若几秒后版本号未刷新，请手动刷新页面）`;
         applyStatus = { kind: 'ok', text: okMsg };
-        notify('success', okMsg);
+        notify('success', okMsg, toastTitle);
       } else {
+        storeSnap = engine.writeUpdateNoticeStore({ pendingUpgrade: null });
         const reason = installRes.reason || '当前环境不支持原地覆写';
         const dlMsg = messages.downloadFallbackText
           ? messages.downloadFallbackText(version, reason)
           : `校验通过，但${reason}：已为您导出 v${version} 脚本文件，在酒馆助手中覆盖导入即可（配置不会丢失）`;
         applyStatus = { kind: 'warn', text: dlMsg };
-        notify('info', dlMsg);
+        notify('info', dlMsg, toastTitle);
       }
     } catch (err: unknown) {
+      storeSnap = engine.writeUpdateNoticeStore({ pendingUpgrade: null });
       const rawMsg = (err as Error)?.message || String(err);
       const prefix = messages.applyErrorPrefix || '';
       const msg = `${prefix}${rawMsg}`;
       applyStatus = { kind: 'err', text: msg };
-      notify('warning', msg);
+      notify('warning', msg, toastTitle);
     } finally {
       applying = false;
       storeSnap = engine.readUpdateNoticeStore();
@@ -488,8 +506,32 @@ export function createScriptUpdaterController(
     }
   }
 
+  function consumePendingUpgradeNotice(): void {
+    const store = engine.readUpdateNoticeStore();
+    const pending = store.pendingUpgrade;
+    if (!pending || typeof pending !== 'object') return;
+    const now = Date.now();
+    const ageMs = now - Number(pending.at || 0);
+    const isFresh = ageMs >= 0 && ageMs <= 5 * 60 * 1000;
+    if (!isFresh) {
+      storeSnap = engine.writeUpdateNoticeStore({ pendingUpgrade: null });
+      return;
+    }
+    if (pending.to && compareScriptVersions(config.version, pending.to) >= 0) {
+      storeSnap = engine.writeUpdateNoticeStore({ pendingUpgrade: null });
+      if (!pending.notified) {
+        const fromLabel = pending.from ? `（原 v${pending.from}）` : '';
+        const msg = messages.reloadedSuccessText
+          ? messages.reloadedSuccessText(config.version, pending.from || '')
+          : `已无损升级至 v${config.version}${fromLabel}，新版脚本已加载生效！`;
+        notify('success', msg, toastTitle);
+      }
+    }
+  }
+
   function startSchedule(): void {
     if (intervalTimer !== null || disposed) return;
+    consumePendingUpgradeNotice();
     const tick = () => {
       if (disposed) return;
       checkForUpdates().catch(err => console.info(`${logPrefix} 自动检查更新出错:`, err));

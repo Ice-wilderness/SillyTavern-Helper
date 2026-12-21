@@ -1,17 +1,17 @@
 {
-  "latest": "3.3.0",
+  "latest": "3.3.1",
   "minSafe": "",
   "url": "https://github.com/Ice-wilderness/SillyTavern-Helper/tree/main/releases/%E5%90%8C%E4%BA%BA%E5%9B%BE%E9%89%B4",
   "notes": [
-    "绿灯区批量管理新增「排整作」按钮，区分单角色排除与整部作品排除，支持勾选后一键整部屏蔽并可撤销",
-    "绿灯按作品分组的单人零散区新增「排零散作品」快捷按钮，全作品目录页新增「批量排除」模式（支持全选本页批量排除与恢复）",
-    "排除名单的搜索筛选、全选当前筛选与批量恢复同步支持整部作品排除胶囊"
+    "修复 v3.3.0 一键原地更新后因公共 API 遗留旧函数引用导致脚本启动报错、面板消失且底部按钮无法打开的问题",
+    "修复全作品目录页渲染批量排除按钮时引用未定义变量 worksList 的异常",
+    "优化在线更新成功提示：改用宿主 toastr 持久提示并在脚本重载后自动补发升级成功通知，避免卸载重载期间丢失提示"
   ],
   "notice": "",
   "announcementPath": "",
   "package": {
     "path": "releases/同人图鉴/同人图鉴-酒馆脚本（一键导入版）.json",
-    "size": 363420,
-    "sha256": "ff234cb05d2a21012a5a8c9e9d02ae50a6ca11d9663d7d9112b3654c73abe994"
+    "size": 364594,
+    "sha256": "2cd7fca1a6ded1ddac50695bbb796472e6d78f2d2c1ea4c74bc7808d063dc43e"
   }
 }

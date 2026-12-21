@@ -21,6 +21,13 @@ export interface UpdateManifest {
   package: UpdatePackageMeta | null;
 }
 
+export interface PendingUpgradeRecord {
+  from: string;
+  to: string;
+  at: number;
+  notified?: boolean;
+}
+
 export interface UpdateNoticeStore {
   checkedAt?: number;
   okAt?: number;
@@ -30,6 +37,7 @@ export interface UpdateNoticeStore {
   ignoredVersion?: string;
   toastedVersion?: string;
   toastedNoticeHash?: string;
+  pendingUpgrade?: PendingUpgradeRecord | null;
 }
 
 export interface UpdateInfo {
@@ -255,6 +263,7 @@ export interface ScriptUpdaterMessages {
   checkingBannerText?: string;
   validatingText?: (source: string, latest: string) => string;
   inplaceSuccessText?: (version: string) => string;
+  reloadedSuccessText?: (version: string, fromVersion: string) => string;
   downloadFallbackText?: (version: string, reason: string) => string;
   applyErrorPrefix?: string;
   autoCheckEnabledToast?: string;

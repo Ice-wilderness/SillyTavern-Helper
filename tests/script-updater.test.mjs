@@ -217,6 +217,57 @@ test('createScriptUpdaterController 完整生命周期：自动检查节流、To
   assert.equal(afterDispose.skipped, 'disposed');
 });
 
+test('createScriptUpdaterController 跨重载补发升级成功提示，且旧版已提示时不重复弹窗', () => {
+  const storage = createMemoryStorage();
+  const cfgV2 = updaterMod.defineScriptUpdateConfig({
+    scriptKey: 'demo-reload',
+    displayName: '重载测试脚本',
+    version: '2.0.0',
+    scriptId: '11111111-2222-4333-8444-555555555555',
+    releaseDir: 'releases/测试脚本',
+    packageFileName: '测试脚本-酒馆脚本（一键导入版）.json',
+  });
+
+  // 场景 A：旧实例在 updateScriptTreesWith 期间被立刻销毁，notified 仍为 false -> 新实例启动后必须补发成功提示
+  storage.setItem(
+    cfgV2.storageKey,
+    JSON.stringify({
+      pendingUpgrade: { from: '1.0.0', to: '2.0.0', at: Date.now(), notified: false },
+    }),
+  );
+  const toastsA = [];
+  const ctrlA = updaterMod.createScriptUpdaterController(cfgV2, {
+    storage,
+    isAutoCheckEnabled: () => false,
+    notify: (level, message, title) => toastsA.push({ level, message, title }),
+  });
+  ctrlA.startSchedule();
+  assert.equal(toastsA.length, 1);
+  assert.equal(toastsA[0].level, 'success');
+  assert.match(toastsA[0].message, /v2\.0\.0/);
+  assert.match(toastsA[0].message, /v1\.0\.0/);
+  assert.equal(JSON.parse(storage.getItem(cfgV2.storageKey)).pendingUpgrade, null);
+  ctrlA.dispose();
+
+  // 场景 B：旧实例已成功弹出提示（notified: true）-> 新实例启动后只清理标记，不重复弹窗
+  storage.setItem(
+    cfgV2.storageKey,
+    JSON.stringify({
+      pendingUpgrade: { from: '1.0.0', to: '2.0.0', at: Date.now(), notified: true },
+    }),
+  );
+  const toastsB = [];
+  const ctrlB = updaterMod.createScriptUpdaterController(cfgV2, {
+    storage,
+    isAutoCheckEnabled: () => false,
+    notify: (level, message, title) => toastsB.push({ level, message, title }),
+  });
+  ctrlB.startSchedule();
+  assert.equal(toastsB.length, 0);
+  assert.equal(JSON.parse(storage.getItem(cfgV2.storageKey)).pendingUpgrade, null);
+  ctrlB.dispose();
+});
+
 test('exportScriptPackage 生成开发版、一键导入版与 update.json 并保留已有公告配置', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'st-updater-export-'));
   try {
