@@ -88,19 +88,23 @@ export type ChatTianyiState = z.infer<typeof ChatTianyiStateSchema>;
 
 export const GlobalTianyiStoreSchema = z
   .object({
-    worldbookName: z.string().min(1).default('天意（外挂用）'),
-    bindTarget: z.enum(BIND_TARGET_LIST).default('character_additional'),
-    enableConfirmBlock: z.boolean().default(true),
-    confirmDisplayMode: z.enum(CONFIRM_DISPLAY_LIST).default('fold'),
-    showFloatingSeal: z.boolean().default(true),
+    worldbookName: z.string().min(1).default('天意（外挂用）').catch('天意（外挂用）'),
+    bindTarget: z.enum(BIND_TARGET_LIST).default('character_additional').catch('character_additional'),
+    enableConfirmBlock: z.boolean().default(true).catch(true),
+    confirmDisplayMode: z.enum(CONFIRM_DISPLAY_LIST).default('fold').catch('fold'),
+    showFloatingSeal: z.boolean().default(true).catch(true),
     sealPosition: z
       .object({
-        x: z.number().default(-1),
-        y: z.number().default(140),
+        x: z.number().default(-1).catch(-1),
+        y: z.number().default(140).catch(140),
       })
-      .prefault({}),
-    presets: z.array(TianyiDecreeSchema).default([]),
-    presetsInitialized: z.boolean().default(false),
+      .prefault({})
+      .catch({ x: -1, y: 140 }),
+    presets: z.array(TianyiDecreeSchema).default([]).catch([]),
+    presetsInitialized: z.boolean().default(false).catch(false),
+    scriptButtonInitialized: z.boolean().default(false).catch(false),
+    autoCheckUpdate: z.boolean().default(true).catch(true),
+    updatedAt: z.number().default(0).catch(0),
   })
   .prefault({});
 export type GlobalTianyiStore = z.infer<typeof GlobalTianyiStoreSchema>;
@@ -108,6 +112,7 @@ export type GlobalTianyiStore = z.infer<typeof GlobalTianyiStoreSchema>;
 export const DEFAULT_WORLDBOOK_NAME = '天意（外挂用）';
 export const CHAT_VAR_KEY = '__tianyi_state';
 export const GLOBAL_VAR_KEY = '__tianyi_global';
+export const GLOBAL_LOCAL_STORAGE_KEY = 'tianyi-plugin:global-store:v1';
 
 export const DEFAULT_TIANYI_PRESETS: TianyiDecree[] = [
   {

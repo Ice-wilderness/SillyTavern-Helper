@@ -12,16 +12,38 @@ import {
   ChatTianyiStateSchema,
   DECREE_PACING_LIST,
   DEFAULT_TIANYI_PRESETS,
+  GLOBAL_LOCAL_STORAGE_KEY,
   GLOBAL_VAR_KEY,
   GlobalTianyiStoreSchema,
   TianyiDecreeSchema,
 } from './schema';
+import {
+  readScriptButtonVisible,
+  setScriptButtonVisibleInTavern,
+  syncScriptButtonOnStartup,
+} from './script-button';
 import type { WorldbookRuntimeStatus } from './sync-engine';
 import {
   inspectWorldbookStatus,
   purgeManagedWorldbook,
   TianyiSyncScheduler,
 } from './sync-engine';
+import type { CheckUpdateResult, UpdateInfo, UpdateNoticeStore } from './updater';
+import {
+  compareScriptVersions,
+  computeUpdateInfo,
+  downloadUpdatePackage,
+  escapeHtmlText,
+  fetchManifestWithFallback,
+  formatAnnouncementSnippet,
+  getUpdateBadgeLevel,
+  installUpdatedScriptObject,
+  readUpdateNoticeStore,
+  sha256HexPure,
+  validateUpdatedScriptJson,
+  writeUpdateNoticeStore,
+} from './updater';
+import { TIANYI_SCRIPT_NAME, TIANYI_UPDATE_CONFIG, TIANYI_VERSION } from './version';
 
 export function appendItemChronologically<T>(list: T[], item: T): T[] {
   list.push(item);
@@ -60,24 +82,96 @@ function checkHasActiveChat(): boolean {
   }
 }
 
+function getHostLocalStorage(): Storage | null {
+  try {
+    const hostWin = (typeof window !== 'undefined' ? window.parent || window : null) as Window | null;
+    return hostWin?.localStorage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+  } catch {
+    try {
+      return typeof localStorage !== 'undefined' ? localStorage : null;
+    } catch {
+      return null;
+    }
+  }
+}
+
+function readGlobalStoreMirror(): GlobalTianyiStore | null {
+  try {
+    const raw = getHostLocalStorage()?.getItem(GLOBAL_LOCAL_STORAGE_KEY);
+    if (!raw) return null;
+    const parsedJson = JSON.parse(raw) as unknown;
+    const parsed = GlobalTianyiStoreSchema.safeParse(parsedJson);
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeGlobalStoreMirror(store: GlobalTianyiStore): void {
+  try {
+    getHostLocalStorage()?.setItem(GLOBAL_LOCAL_STORAGE_KEY, JSON.stringify(store));
+  } catch {
+    // 忽略浏览器隐私模式或配额异常
+  }
+}
+
 function readGlobalStoreFromTavern(): GlobalTianyiStore {
+  const mirrorStore = readGlobalStoreMirror();
+  let tavernStore: GlobalTianyiStore | null = null;
+  let hasTavernRecord = false;
+
   try {
     const rawVars = getVariables({ type: 'global' });
-    const parsed = GlobalTianyiStoreSchema.safeParse(rawVars?.[GLOBAL_VAR_KEY]);
-    const store = parsed.success ? parsed.data : GlobalTianyiStoreSchema.parse({});
-    if (!store.presetsInitialized) {
-      store.presets = klona(DEFAULT_TIANYI_PRESETS);
-      store.presetsInitialized = true;
-      insertOrAssignVariables({ [GLOBAL_VAR_KEY]: klona(store) }, { type: 'global' });
+    if (rawVars && typeof rawVars[GLOBAL_VAR_KEY] === 'object' && rawVars[GLOBAL_VAR_KEY] !== null) {
+      hasTavernRecord = true;
+      const parsed = GlobalTianyiStoreSchema.safeParse(rawVars[GLOBAL_VAR_KEY]);
+      if (parsed.success) {
+        tavernStore = parsed.data;
+      }
     }
-    return store;
   } catch (err) {
-    console.warn('[天意] 读取全局配置异常，使用默认值:', err);
-    return GlobalTianyiStoreSchema.parse({
-      presets: klona(DEFAULT_TIANYI_PRESETS),
-      presetsInitialized: true,
-    });
+    console.warn('[天意] 读取全局配置异常，尝试回退本地缓存:', err);
   }
+
+  let resolved: GlobalTianyiStore;
+  let needSyncBackToTavern = false;
+
+  if (tavernStore && mirrorStore) {
+    // 防止用户修改设置后立刻刷新页面（酒馆 saveSettingsDebounced 尚未落盘）导致按钮/开关复原
+    if (mirrorStore.updatedAt > tavernStore.updatedAt) {
+      resolved = mirrorStore;
+      needSyncBackToTavern = true;
+    } else {
+      resolved = tavernStore;
+      writeGlobalStoreMirror(resolved);
+    }
+  } else if (tavernStore) {
+    resolved = tavernStore;
+    writeGlobalStoreMirror(resolved);
+  } else if (mirrorStore) {
+    resolved = mirrorStore;
+    needSyncBackToTavern = true;
+  } else {
+    resolved = GlobalTianyiStoreSchema.parse({});
+  }
+
+  if (!resolved.presetsInitialized) {
+    resolved.presets = klona(DEFAULT_TIANYI_PRESETS);
+    resolved.presetsInitialized = true;
+    resolved.updatedAt = Math.max(resolved.updatedAt, Date.now());
+    needSyncBackToTavern = true;
+  }
+
+  if (needSyncBackToTavern || !hasTavernRecord) {
+    writeGlobalStoreMirror(resolved);
+    try {
+      insertOrAssignVariables({ [GLOBAL_VAR_KEY]: klona(resolved) }, { type: 'global' });
+    } catch {
+      // 忽略初始化写回异常
+    }
+  }
+
+  return resolved;
 }
 
 function readChatStateFromTavern(hasChat: boolean): ChatTianyiState {
@@ -101,6 +195,29 @@ export const useTianyiStore = defineStore('tianyi', () => {
   const isModalOpen = ref<boolean>(false);
   const activeTab = ref<'chat' | 'presets' | 'settings'>('chat');
   const isSyncing = ref<boolean>(false);
+  const isScriptButtonVisible = ref<boolean>(readScriptButtonVisible());
+
+  // ===== 自动更新状态 =====
+  const updateStoreSnapshot = ref<UpdateNoticeStore>(readUpdateNoticeStore());
+  const updateChecking = ref<boolean>(false);
+  const updateApplying = ref<boolean>(false);
+  const updateApplyStatus = ref<{ kind: 'info' | 'ok' | 'warn' | 'err'; text: string } | null>(null);
+  const manualUpdateBanner = ref<{ kind: 'info' | 'ok' | 'warn' | 'urgent'; text: string; showAction: boolean } | null>(
+    null,
+  );
+  const manualUpdateNoticeActive = ref<boolean>(false);
+
+  let updateDisposed = false;
+  let updateUrgentToasted = false;
+  let updateFirstTimer: ReturnType<typeof setTimeout> | null = null;
+  let updateIntervalTimer: ReturnType<typeof setInterval> | null = null;
+  let manualBannerTimer: ReturnType<typeof setTimeout> | null = null;
+  let inflightCheckPromise: Promise<CheckUpdateResult> | null = null;
+
+  const updateInfo = computed<UpdateInfo>(() => computeUpdateInfo(updateStoreSnapshot.value, TIANYI_VERSION));
+  const updateBadgeLevel = computed<0 | 1 | 2>(() =>
+    getUpdateBadgeLevel(updateInfo.value, globalStore.value.autoCheckUpdate, manualUpdateNoticeActive.value),
+  );
 
   const activeDecrees = computed(() =>
     hasActiveChat.value && chatState.value.enabled
@@ -123,8 +240,11 @@ export const useTianyiStore = defineStore('tianyi', () => {
   });
 
   function saveGlobalStore(): void {
+    globalStore.value.updatedAt = Date.now();
+    const snapshot = klona(globalStore.value);
+    writeGlobalStoreMirror(snapshot);
     try {
-      insertOrAssignVariables({ [GLOBAL_VAR_KEY]: klona(globalStore.value) }, { type: 'global' });
+      insertOrAssignVariables({ [GLOBAL_VAR_KEY]: snapshot }, { type: 'global' });
     } catch (err) {
       console.error('[天意] 保存全局配置失败:', err);
     }
@@ -465,6 +585,353 @@ export const useTianyiStore = defineStore('tianyi', () => {
     saveGlobalStore();
   }
 
+  function initScriptButtonOnStartup(): void {
+    const res = syncScriptButtonOnStartup(globalStore.value.scriptButtonInitialized);
+    isScriptButtonVisible.value = res.visible;
+    if (res.shouldMarkInitialized) {
+      globalStore.value.scriptButtonInitialized = true;
+      saveGlobalStore();
+    }
+  }
+
+  function syncScriptButtonStateFromTavern(): void {
+    isScriptButtonVisible.value = readScriptButtonVisible();
+  }
+
+  function setScriptButtonVisible(visible: boolean): void {
+    const next = setScriptButtonVisibleInTavern(visible);
+    isScriptButtonVisible.value = next;
+    if (!globalStore.value.scriptButtonInitialized) {
+      globalStore.value.scriptButtonInitialized = true;
+      saveGlobalStore();
+    }
+  }
+
+  // ===== 版本检查与免口令自动更新 Actions =====
+
+  function refreshUpdateStoreSnapshot(): void {
+    updateStoreSnapshot.value = readUpdateNoticeStore();
+  }
+
+  function openUpdateSection(): void {
+    activeTab.value = 'settings';
+    isModalOpen.value = true;
+  }
+
+  function clearManualUpdateBanner(): void {
+    if (manualBannerTimer !== null) {
+      clearTimeout(manualBannerTimer);
+      manualBannerTimer = null;
+    }
+    manualUpdateBanner.value = null;
+  }
+
+  function setManualUpdateBanner(
+    kind: 'info' | 'ok' | 'warn' | 'urgent',
+    text: string,
+    options?: { showAction?: boolean; autoHideMs?: number },
+  ): void {
+    if (manualBannerTimer !== null) {
+      clearTimeout(manualBannerTimer);
+      manualBannerTimer = null;
+    }
+    manualUpdateBanner.value = {
+      kind,
+      text: String(text || ''),
+      showAction: Boolean(options?.showAction),
+    };
+    const autoHideMs = options?.autoHideMs ?? 0;
+    if (autoHideMs > 0 && !updateDisposed) {
+      manualBannerTimer = setTimeout(() => {
+        manualBannerTimer = null;
+        if (!updateDisposed) clearManualUpdateBanner();
+      }, autoHideMs);
+    }
+  }
+
+  function showClickableUpdateToast(level: 'info' | 'warning', message: string, title: string = TIANYI_SCRIPT_NAME): void {
+    try {
+      toastr[level](escapeHtmlText(message), escapeHtmlText(title), {
+        escapeHtml: false,
+        closeButton: true,
+        timeOut: 15000,
+        extendedTimeOut: 5000,
+        onclick: () => {
+          openUpdateSection();
+        },
+      });
+    } catch {
+      toastr[level](message, title);
+    }
+  }
+
+  function maybeToastUpdate(info: UpdateInfo, manual: boolean): void {
+    const m = info.manifest;
+    if (!m) return;
+
+    const ann = info.announcement;
+    if (ann) {
+      const annDigest = sha256HexPure(new TextEncoder().encode(ann)).slice(0, 16);
+      if (info.store.toastedNoticeHash !== annDigest) {
+        updateStoreSnapshot.value = writeUpdateNoticeStore({ toastedNoticeHash: annDigest });
+        showClickableUpdateToast('info', formatAnnouncementSnippet(ann), `${TIANYI_SCRIPT_NAME} · 更新公告`);
+      }
+    }
+
+    if (!info.hasNewer) return;
+
+    if (info.urgent) {
+      if (!manual && updateUrgentToasted) return;
+      updateUrgentToasted = true;
+      showClickableUpdateToast(
+        'warning',
+        `当前 v${TIANYI_VERSION} 低于安全基线，建议尽快更新到 v${m.latest}（点此一键更新）`,
+      );
+      return;
+    }
+
+    if (!manual) {
+      if (info.ignored) return;
+      if (info.store.toastedVersion && compareScriptVersions(info.store.toastedVersion, m.latest) >= 0) {
+        return;
+      }
+    }
+
+    updateStoreSnapshot.value = writeUpdateNoticeStore({ toastedVersion: m.latest });
+    showClickableUpdateToast(
+      'info',
+      `发现新版本 v${m.latest}（当前 v${TIANYI_VERSION}），点此查看更新内容并一键更新`,
+    );
+  }
+
+  function afterUpdateInfoChanged(manual: boolean, result: CheckUpdateResult | null): void {
+    if (updateDisposed) return;
+    refreshUpdateStoreSnapshot();
+    const info = updateInfo.value;
+    if (manual) {
+      manualUpdateNoticeActive.value = Boolean(result?.ok && info.hasNewer && (!info.ignored || info.urgent));
+    }
+
+    if (manual && result) {
+      if (!result.ok) {
+        const why = (result.errors || []).slice(0, 5).join('；');
+        const msg = `检查更新失败：GitHub / jsDelivr 均无法连接${why ? `（${why}）` : ''}`;
+        setManualUpdateBanner('warn', msg, { showAction: false, autoHideMs: 8000 });
+        toastr.warning(msg);
+      } else if (!info.hasNewer) {
+        const cdnTip = /jsDelivr/.test(result.source || '') ? '；GitHub 直连失败，镜像缓存可能存在延迟' : '';
+        const msg = `当前 v${TIANYI_VERSION} 已是最新版本（来源：${result.source || '-'}${cdnTip}）`;
+        setManualUpdateBanner('ok', msg, { showAction: false, autoHideMs: 6500 });
+        toastr.success(msg);
+      } else if (info.manifest) {
+        const msg = info.urgent
+          ? `当前 v${TIANYI_VERSION} 低于安全基线，建议尽快更新到 v${info.manifest.latest}`
+          : `发现新版本 v${info.manifest.latest}（当前 v${TIANYI_VERSION}）${info.ignored ? '（已忽略，仍可更新）' : ''}`;
+        setManualUpdateBanner(info.urgent ? 'urgent' : 'ok', msg, { showAction: true, autoHideMs: 0 });
+      }
+    }
+
+    maybeToastUpdate(info, manual);
+  }
+
+  async function checkForUpdates(options?: { manual?: boolean; silent?: boolean }): Promise<CheckUpdateResult> {
+    const manual = options?.manual === true;
+    const silent = options?.silent === true;
+
+    if (updateDisposed) return { ok: false, skipped: 'disposed' };
+    if (!manual && !globalStore.value.autoCheckUpdate) return { ok: false, skipped: 'disabled' };
+
+    if (!manual) {
+      const last = Number(readUpdateNoticeStore().checkedAt || 0);
+      const now = Date.now();
+      if (last > 0 && now >= last && now - last < TIANYI_UPDATE_CONFIG.checkIntervalMs) {
+        afterUpdateInfoChanged(false, null);
+        return { ok: false, skipped: 'throttled' };
+      }
+    }
+
+    if (!inflightCheckPromise) {
+      inflightCheckPromise = (async () => {
+        // 先写时间戳占位，避免多个标签页同时发起重复检查
+        updateStoreSnapshot.value = writeUpdateNoticeStore({ checkedAt: Date.now() });
+        updateChecking.value = true;
+        if (manual && !silent) {
+          setManualUpdateBanner('info', '正在检查最新版本与公告…', { showAction: false, autoHideMs: 0 });
+        }
+        try {
+          const prevManifest = readUpdateNoticeStore().manifest ?? null;
+          const res = await fetchManifestWithFallback(manual, { prevManifest });
+          if (updateDisposed) return { ok: false, skipped: 'disposed' };
+
+          if (res.ok && res.manifest) {
+            const now = Date.now();
+            updateStoreSnapshot.value = writeUpdateNoticeStore({
+              checkedAt: now,
+              okAt: now,
+              source: res.source || '',
+              error: '',
+              manifest: res.manifest,
+            });
+            if (res.errors && res.errors.length > 0) {
+              console.info(`[天意] 检查更新：部分源不可用（已改用 ${res.source}）`, res.errors);
+            }
+            return res;
+          }
+
+          updateStoreSnapshot.value = writeUpdateNoticeStore({
+            checkedAt: Date.now(),
+            error: (res.errors || []).join('；'),
+          });
+          console.info('[天意] 检查更新失败:', res.errors);
+          return res;
+        } finally {
+          updateChecking.value = false;
+          inflightCheckPromise = null;
+        }
+      })();
+    }
+
+    const result = await inflightCheckPromise;
+    if (silent) {
+      refreshUpdateStoreSnapshot();
+    } else {
+      afterUpdateInfoChanged(manual, result);
+    }
+    return result;
+  }
+
+  async function applyOneClickUpdate(): Promise<void> {
+    if (updateDisposed || updateApplying.value) return;
+    updateApplying.value = true;
+    updateApplyStatus.value = { kind: 'info', text: '正在同步最新版本信息…' };
+
+    try {
+      if (inflightCheckPromise) {
+        try {
+          await inflightCheckPromise;
+        } catch {
+          // 忽略在途检查异常，下方重新强制检查
+        }
+      }
+
+      const checkRes = await checkForUpdates({ manual: true, silent: true });
+      const info = updateInfo.value;
+      const m = info.manifest;
+
+      if (!checkRes.ok && (!m || !info.hasNewer || !m.package)) {
+        const why = (checkRes.errors || []).slice(0, 4).join('；');
+        throw new Error(`同步最新版本信息失败：GitHub / jsDelivr 均无法连接${why ? `（${why}）` : ''}`);
+      }
+
+      if (!m || !info.hasNewer) {
+        const latestLabel = m?.latest ? `（线上最新 v${m.latest}）` : '';
+        const okMsg = `当前 v${TIANYI_VERSION} 已是最新版本${latestLabel}，无需更新`;
+        updateApplyStatus.value = { kind: 'ok', text: okMsg };
+        toastr.info(okMsg);
+        return;
+      }
+
+      if (!m.package) {
+        const warnMsg = `已检测到新版本 v${m.latest}，但清单未提供自动更新包，请点击「前往发布页」手动下载导入`;
+        updateApplyStatus.value = { kind: 'warn', text: warnMsg };
+        toastr.warning(warnMsg);
+        return;
+      }
+
+      const cacheTip = !checkRes.ok ? '（实时同步失败，改用本地缓存清单）' : '';
+      const { rawText, source } = await downloadUpdatePackage(m.package, {
+        isDisposed: () => updateDisposed,
+        onProgress: msg => {
+          updateApplyStatus.value = { kind: 'info', text: `${msg}${cacheTip}` };
+        },
+      });
+
+      updateApplyStatus.value = {
+        kind: 'info',
+        text: `已从 ${source} 获取 v${m.latest} 更新包，正在校验完整性…`,
+      };
+      const { obj, version } = validateUpdatedScriptJson(rawText, m.latest, TIANYI_VERSION);
+
+      updateStoreSnapshot.value = writeUpdateNoticeStore({ ignoredVersion: '' });
+      updateApplyStatus.value = { kind: 'info', text: `校验通过，正在原地无损写入 v${version}…` };
+
+      const installRes = await installUpdatedScriptObject(obj, rawText, version);
+      if (installRes.mode === 'inplace') {
+        const okMsg = `已无损升级到 v${version}！酒馆助手将自动重载（若几秒后版本号未刷新，请手动刷新页面）`;
+        updateApplyStatus.value = { kind: 'ok', text: okMsg };
+        toastr.success(okMsg);
+      } else {
+        const dlMsg = `校验通过，但${installRes.reason}：已为您导出 v${version} 脚本文件，在酒馆助手中覆盖导入即可（配置不会丢失）`;
+        updateApplyStatus.value = { kind: 'warn', text: dlMsg };
+        toastr.info(dlMsg);
+      }
+    } catch (err: unknown) {
+      const msg = (err as Error)?.message || String(err);
+      updateApplyStatus.value = { kind: 'err', text: msg };
+      toastr.warning(msg);
+    } finally {
+      updateApplying.value = false;
+      refreshUpdateStoreSnapshot();
+    }
+  }
+
+  function setAutoCheckUpdate(enabled: boolean): void {
+    const next = Boolean(enabled);
+    if (!next) {
+      manualUpdateNoticeActive.value = false;
+    }
+    globalStore.value.autoCheckUpdate = next;
+    saveGlobalStore();
+    toastr.info(
+      next
+        ? '已开启自动检查更新（每小时检查一次版本号与公告，点击更新后才会下载）'
+        : '已关闭自动检查更新（仍可随时手动点击「立即检查」）',
+    );
+    if (next) {
+      void checkForUpdates();
+    }
+  }
+
+  function ignoreCurrentUpdate(): void {
+    const info = updateInfo.value;
+    if (!info.hasNewer || info.urgent || !info.manifest) return;
+    manualUpdateNoticeActive.value = false;
+    clearManualUpdateBanner();
+    updateStoreSnapshot.value = writeUpdateNoticeStore({
+      ignoredVersion: info.manifest.latest,
+      toastedVersion: info.manifest.latest,
+    });
+    toastr.info(`已忽略 v${info.manifest.latest}，发布更新版本时再提醒`);
+  }
+
+  function startUpdateSchedule(): void {
+    if (updateIntervalTimer !== null || updateDisposed) return;
+    const tick = () => {
+      if (updateDisposed) return;
+      checkForUpdates().catch(err => console.info('[天意] 自动检查更新出错:', err));
+    };
+    updateFirstTimer = setTimeout(() => {
+      updateFirstTimer = null;
+      tick();
+    }, TIANYI_UPDATE_CONFIG.firstCheckDelayMs);
+    updateIntervalTimer = setInterval(tick, TIANYI_UPDATE_CONFIG.tickMs);
+  }
+
+  function stopUpdateSchedule(): void {
+    if (updateFirstTimer !== null) {
+      clearTimeout(updateFirstTimer);
+      updateFirstTimer = null;
+    }
+    if (updateIntervalTimer !== null) {
+      clearInterval(updateIntervalTimer);
+      updateIntervalTimer = null;
+    }
+    if (manualBannerTimer !== null) {
+      clearTimeout(manualBannerTimer);
+      manualBannerTimer = null;
+    }
+  }
+
   function updateSealPosition(x: number, y: number): void {
     globalStore.value.sealPosition = { x: Math.round(x), y: Math.round(y) };
     saveGlobalStore();
@@ -512,6 +979,8 @@ export const useTianyiStore = defineStore('tianyi', () => {
   }
 
   function disposeStore(): void {
+    updateDisposed = true;
+    stopUpdateSchedule();
     scheduler.dispose();
   }
 
@@ -522,9 +991,16 @@ export const useTianyiStore = defineStore('tianyi', () => {
     isModalOpen,
     activeTab,
     isSyncing,
+    isScriptButtonVisible,
     activeDecrees,
     activeDecreeCount,
     wbStatus,
+    updateInfo,
+    updateBadgeLevel,
+    updateChecking,
+    updateApplying,
+    updateApplyStatus,
+    manualUpdateBanner,
     reloadForChatChange,
     refreshWorldbookInspection,
     flushWorldbookSync,
@@ -550,6 +1026,9 @@ export const useTianyiStore = defineStore('tianyi', () => {
     exportPresetsJson,
     importPresetsJson,
     setShowFloatingSeal,
+    initScriptButtonOnStartup,
+    syncScriptButtonStateFromTavern,
+    setScriptButtonVisible,
     updateSealPosition,
     resetSealPosition,
     setBindTarget,
@@ -557,6 +1036,14 @@ export const useTianyiStore = defineStore('tianyi', () => {
     setConfirmDisplayMode,
     manualForceSync,
     cleanAndRemoveWorldbook,
+    openUpdateSection,
+    clearManualUpdateBanner,
+    checkForUpdates,
+    applyOneClickUpdate,
+    setAutoCheckUpdate,
+    ignoreCurrentUpdate,
+    startUpdateSchedule,
+    stopUpdateSchedule,
     disposeStore,
   };
 });

@@ -9,7 +9,7 @@
       'is-open': store.isModalOpen,
     }"
     :style="sealStyle"
-    title="点击打开【天意】因果律面板（可按住拖拽位置）"
+    :title="sealTitle"
     @pointerdown="onPointerDown"
     @pointermove="onPointerMove"
     @pointerup="onPointerUp"
@@ -18,6 +18,11 @@
     <div class="tianyi-seal-inner">
       <span class="tianyi-seal-char tianyi-serif">天</span>
     </div>
+    <span
+      v-if="store.updateBadgeLevel > 0"
+      class="tianyi-seal-update-dot"
+      :class="{ 'is-urgent': store.updateBadgeLevel === 2 }"
+    ></span>
     <span v-if="store.activeDecreeCount > 0" class="tianyi-seal-badge">
       {{ store.activeDecreeCount }}
     </span>
@@ -76,6 +81,15 @@ const sealStyle = computed(() => ({
   left: `${pos.value.x}px`,
   top: `${pos.value.y}px`,
 }));
+
+const sealTitle = computed(() => {
+  const base = '点击打开【天意】因果律面板（可按住拖拽位置）';
+  if (store.updateBadgeLevel > 0 && store.updateInfo.manifest) {
+    const ver = store.updateInfo.manifest.latest;
+    return `${base} · 发现新版本 v${ver}`;
+  }
+  return base;
+});
 
 function onPointerDown(e: PointerEvent): void {
   if (e.button !== 0 && e.pointerType === 'mouse') return;
@@ -224,6 +238,24 @@ onBeforeUnmount(() => {
   text-align: center;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
   pointer-events: none;
+}
+
+.tianyi-seal-update-dot {
+  position: absolute;
+  top: -4px;
+  left: -4px;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: #45b28d;
+  border: 1.5px solid #14151b;
+  box-shadow: 0 0 8px rgba(69, 178, 141, 0.85);
+  pointer-events: none;
+}
+
+.tianyi-seal-update-dot.is-urgent {
+  background: #e2514a;
+  box-shadow: 0 0 9px rgba(226, 81, 74, 0.95);
 }
 
 @keyframes tianyi-pulse {

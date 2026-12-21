@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -20,6 +21,8 @@ function createTsLoader() {
     console,
     setTimeout,
     clearTimeout,
+    setInterval,
+    clearInterval,
     Date,
     Math,
     JSON,
@@ -33,6 +36,17 @@ function createTsLoader() {
     String,
     Number,
     RegExp,
+    URL,
+    Uint8Array,
+    Uint32Array,
+    DataView,
+    TextEncoder,
+    TextDecoder,
+    AbortController,
+    atob,
+    btoa,
+    encodeURIComponent,
+    decodeURIComponent,
     z,
   };
   sandbox.globalThis = sandbox;
@@ -83,6 +97,9 @@ const { loadModule } = createTsLoader();
 const schemaMod = loadModule('./schema.ts');
 const tplMod = loadModule('./worldbook-template.ts');
 const syncMod = loadModule('./sync-engine.ts');
+const versionMod = loadModule('./version.ts');
+const updaterMod = loadModule('./updater.ts');
+const scriptBtnMod = loadModule('./script-button.ts');
 
 // 为加载 store.ts 中的纯顺序辅助函数注入最小占位符
 const storeLoader = (() => {
@@ -91,6 +108,8 @@ const storeLoader = (() => {
     console,
     setTimeout,
     clearTimeout,
+    setInterval,
+    clearInterval,
     Date,
     Math,
     JSON,
@@ -104,6 +123,17 @@ const storeLoader = (() => {
     String,
     Number,
     RegExp,
+    URL,
+    Uint8Array,
+    Uint32Array,
+    DataView,
+    TextEncoder,
+    TextDecoder,
+    AbortController,
+    atob,
+    btoa,
+    encodeURIComponent,
+    decodeURIComponent,
     z,
     defineStore: (_id, setup) => setup,
     ref: v => ({ value: v }),
@@ -512,4 +542,284 @@ test('条目添加顺序与排序调整：最早添加为条目 1、新添加排
   });
   const coreText = entries[0].content;
   assert.match(coreText, /天意 1：第二条天意[\s\S]*天意 2：第一条天意[\s\S]*天意 3：第三条天意/);
+});
+
+test('脚本按钮刷新防复原：保留已取消显示的 visible=false、不重新添加被删除按钮、手动开关精准同步', () => {
+  // 1. 首次安装且按钮不存在时，仅添加一次并标记已初始化
+  let buttons = [{ name: '其他脚本按钮', visible: true }];
+  let replaceCount = 0;
+  let appendCount = 0;
+  const api = {
+    getScriptButtons: () => buttons,
+    replaceScriptButtons: next => {
+      replaceCount += 1;
+      buttons = structuredClone(next);
+    },
+    appendInexistentScriptButtons: toAdd => {
+      appendCount += 1;
+      for (const b of toAdd) {
+        if (!buttons.some(x => x.name === b.name)) {
+          buttons.push(structuredClone(b));
+        }
+      }
+    },
+  };
+
+  const firstRun = scriptBtnMod.syncScriptButtonOnStartup(false, api);
+  assert.equal(firstRun.visible, true);
+  assert.equal(firstRun.shouldMarkInitialized, true);
+  assert.equal(appendCount, 1);
+  assert.equal(replaceCount, 0);
+
+  // 2. 用户在酒馆助手中取消了「打开天意面板」的显示（visible: false），模拟刷新重启
+  buttons = [
+    { name: '其他脚本按钮', visible: true },
+    { name: scriptBtnMod.SCRIPT_BUTTON_OPEN, visible: false },
+  ];
+  const afterHideReload = scriptBtnMod.syncScriptButtonOnStartup(true, api);
+  assert.equal(afterHideReload.visible, false);
+  assert.equal(afterHideReload.shouldMarkInitialized, false);
+  assert.equal(replaceCount, 0, '刷新页面时绝不可覆盖用户取消显示的按钮');
+  assert.equal(buttons[1].visible, false, '按钮必须保持隐藏状态');
+
+  // 3. 用户在酒馆助手中彻底删除了「打开天意面板」按钮，模拟刷新重启
+  buttons = [{ name: '其他脚本按钮', visible: true }];
+  const afterDeleteReload = scriptBtnMod.syncScriptButtonOnStartup(true, api);
+  assert.equal(afterDeleteReload.visible, false);
+  assert.equal(appendCount, 1, '已初始化后若用户删除了按钮，刷新不可强行重新添加');
+  assert.equal(buttons.length, 1);
+
+  // 4. 用户在天枢设置中主动重新打开开关：仅补回目标按钮并保留其他按钮
+  const reEnabled = scriptBtnMod.setScriptButtonVisibleInTavern(true, api);
+  assert.equal(reEnabled, true);
+  assert.equal(replaceCount, 1);
+  assert.deepEqual(buttons, [
+    { name: '其他脚本按钮', visible: true },
+    { name: scriptBtnMod.SCRIPT_BUTTON_OPEN, visible: true },
+  ]);
+
+  // 5. 用户在天枢设置中关闭开关：将 visible 置为 false 且保留其他按钮
+  const disabled = scriptBtnMod.setScriptButtonVisibleInTavern(false, api);
+  assert.equal(disabled, false);
+  assert.deepEqual(buttons, [
+    { name: '其他脚本按钮', visible: true },
+    { name: scriptBtnMod.SCRIPT_BUTTON_OPEN, visible: false },
+  ]);
+});
+
+test('自动更新核心工具：版本号比较、纯 JS SHA-256 一致性、路径与 URL 安全过滤', () => {
+  assert.equal(updaterMod.compareScriptVersions('1.1.0', '1.1.0'), 0);
+  assert.equal(updaterMod.compareScriptVersions('1.2.0', '1.1.9'), 1);
+  assert.equal(updaterMod.compareScriptVersions('1.10.0', '1.2.0'), 1);
+  assert.equal(updaterMod.compareScriptVersions('1.1.0b', '1.1.0'), 1);
+  assert.equal(updaterMod.compareScriptVersions('1.1.0a', '1.1.0b'), -1);
+
+  // 校验纯 JS SHA-256（覆盖空输入、短输入与跨 64 字节块中文长输入）
+  for (const sample of ['', 'tianyi-updater', '司天监·因果敕令自动更新完整性校验测试'.repeat(20)]) {
+    const bytes = new TextEncoder().encode(sample);
+    const actual = updaterMod.sha256HexPure(bytes);
+    const expected = crypto.createHash('sha256').update(bytes).digest('hex');
+    assert.equal(actual, expected);
+  }
+
+  // 路径校验：允许合法中文路径，拒绝路径穿越与非法字符
+  assert.equal(
+    updaterMod.sanitizeUpdateRelPath('releases/天意/天意-酒馆脚本（一键导入版）.json', /\.json$/i),
+    'releases/天意/天意-酒馆脚本（一键导入版）.json',
+  );
+  assert.equal(updaterMod.sanitizeUpdateRelPath('../secret.json', /\.json$/i), '');
+  assert.equal(updaterMod.sanitizeUpdateRelPath('/etc/passwd.json', /\.json$/i), '');
+  assert.equal(updaterMod.sanitizeUpdateRelPath('releases/天意/update.txt', /\.json$/i), '');
+  assert.match(
+    updaterMod.encodeRepoRelPath('releases/天意/update.json'),
+    /^releases\/%E5%A4%A9%E6%84%8F\/update\.json$/,
+  );
+
+  // URL 白名单仅放行 github.com
+  assert.equal(
+    updaterMod.sanitizeReleaseUrl('https://github.com/Ice-wilderness/SillyTavern-Helper/releases'),
+    'https://github.com/Ice-wilderness/SillyTavern-Helper/releases',
+  );
+  assert.equal(
+    updaterMod.sanitizeReleaseUrl('https://evil.example.com/phishing'),
+    versionMod.TIANYI_UPDATE_CONFIG.releasePageUrl,
+  );
+});
+
+test('自动更新多源检查：Tier 1 优先 GitHub API，失败自动降级 jsDelivr 镜像', async () => {
+  // 1. Tier 1 中 GitHub Raw 与 GitHub API 同版本时优先采用 GitHub API
+  const apiManifest = {
+    latest: '1.2.0',
+    notes: ['来自 GitHub API 最新清单'],
+    package: {
+      path: 'releases/天意/天意-酒馆脚本（一键导入版）.json',
+      size: 2048,
+      sha256: 'a'.repeat(64),
+    },
+  };
+  const rawManifest = {
+    latest: '1.2.0',
+    notes: ['来自 GitHub Raw 旧缓存'],
+  };
+
+  const tier1Res = await updaterMod.fetchManifestWithFallback(true, {
+    fetchFn: async url => {
+      if (url.includes('api.github.com')) {
+        const b64 = Buffer.from(JSON.stringify(apiManifest), 'utf8').toString('base64');
+        return { ok: true, status: 200, text: async () => JSON.stringify({ encoding: 'base64', content: b64 }) };
+      }
+      if (url.includes('raw.githubusercontent.com')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(rawManifest) };
+      }
+      throw new TypeError('unexpected tier2');
+    },
+  });
+
+  assert.equal(tier1Res.ok, true);
+  assert.equal(tier1Res.source, 'GitHub API');
+  assert.equal(tier1Res.manifest.latest, '1.2.0');
+  assert.deepEqual(tier1Res.manifest.notes, ['来自 GitHub API 最新清单']);
+
+  // 2. Tier 1 全部连不上时，自动降级至 Tier 2 jsDelivr
+  const tier2Res = await updaterMod.fetchManifestWithFallback(false, {
+    fetchFn: async url => {
+      if (url.includes('github')) throw new TypeError('network down');
+      if (url.includes('cdn.jsdelivr.net')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ latest: '1.2.1', notes: ['镜像返回'] }) };
+      }
+      return { ok: false, status: 503, text: async () => '' };
+    },
+  });
+
+  assert.equal(tier2Res.ok, true);
+  assert.equal(tier2Res.source, 'jsDelivr');
+  assert.equal(tier2Res.manifest.latest, '1.2.1');
+});
+
+test('免口令一键更新校验与原地无损覆写：防篡改防降级、保留按钮隐藏状态与开发版保护', async () => {
+  const nextVer = '9.9.0';
+  const validScriptObj = {
+    type: 'script',
+    enabled: true,
+    name: `天意 v${nextVer}`,
+    id: versionMod.TIANYI_SCRIPT_ID,
+    content: `// @tianyi-version ${nextVer}\n${'console.info("tianyi");\n'.repeat(80)}`,
+    info: '新版说明',
+    button: {
+      enabled: true,
+      buttons: [{ name: '打开天意面板', visible: true }],
+    },
+    data: { newDefault: 1 },
+    export_with: { data: false, button: true },
+  };
+  const validRawText = JSON.stringify(validScriptObj);
+  const validBytes = new TextEncoder().encode(validRawText);
+  const validSha = crypto.createHash('sha256').update(validBytes).digest('hex');
+
+  // 1. 下载与 SHA-256 校验通过
+  const downloaded = await updaterMod.downloadUpdatePackage(
+    { path: 'releases/天意/天意-酒馆脚本（一键导入版）.json', size: validBytes.length, sha256: validSha },
+    {
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => validBytes.buffer.slice(validBytes.byteOffset, validBytes.byteOffset + validBytes.byteLength),
+      }),
+    },
+  );
+  assert.equal(downloaded.rawText, validRawText);
+
+  // 2. SHA-256 篡改会被拒绝
+  await assert.rejects(
+    () =>
+      updaterMod.downloadUpdatePackage(
+        { path: 'releases/天意/天意-酒馆脚本（一键导入版）.json', size: validBytes.length, sha256: 'f'.repeat(64) },
+        {
+          fetchFn: async () => ({
+            ok: true,
+            status: 200,
+            arrayBuffer: async () => validBytes.buffer.slice(validBytes.byteOffset, validBytes.byteOffset + validBytes.byteLength),
+          }),
+        },
+      ),
+    /SHA-256/,
+  );
+
+  // 3. 合法更新包校验通过；防降级拦截
+  const validated = updaterMod.validateUpdatedScriptJson(validRawText, nextVer, '1.1.0');
+  assert.equal(validated.version, nextVer);
+
+  assert.throws(
+    () => updaterMod.validateUpdatedScriptJson(validRawText, nextVer, '9.9.0'),
+    /防降级/,
+  );
+
+  // 4. 原地无损覆写（支持嵌套文件夹，保留用户原有的 data 与已隐藏的 button）
+  let globalTrees = [
+    {
+      type: 'folder',
+      enabled: true,
+      name: '常用插件',
+      id: 'folder_1',
+      icon: '',
+      color: '',
+      scripts: [
+        {
+          type: 'script',
+          enabled: true,
+          name: '天意 v1.1.0',
+          id: versionMod.TIANYI_SCRIPT_ID,
+          content: 'old content',
+          info: 'old info',
+          button: {
+            enabled: true,
+            buttons: [{ name: '打开天意面板', visible: false }],
+          },
+          data: { userCustom: 'keep-me' },
+          export_with: { data: false, button: true },
+        },
+      ],
+    },
+  ];
+
+  const mockTreeApi = {
+    getId: () => versionMod.TIANYI_SCRIPT_ID,
+    getTrees: ({ type }) => (type === 'global' ? globalTrees : []),
+    updateTrees: (updater, { type }) => {
+      if (type === 'global') {
+        globalTrees = updater(structuredClone(globalTrees));
+      }
+      return globalTrees;
+    },
+  };
+
+  const installRes = await updaterMod.installUpdatedScriptObject(validated.obj, validRawText, nextVer, {
+    api: mockTreeApi,
+    downloadFallback: () => {
+      throw new Error('不应触发下载降级');
+    },
+  });
+
+  assert.equal(installRes.mode, 'inplace');
+  assert.equal(installRes.scope, 'global');
+  const updatedNode = globalTrees[0].scripts[0];
+  assert.equal(updatedNode.name, `天意 v${nextVer}`);
+  assert.equal(updatedNode.content, validScriptObj.content);
+  assert.deepEqual(structuredClone(updatedNode.data), { newDefault: 1, userCustom: 'keep-me' });
+  assert.equal(
+    updatedNode.button.buttons[0].visible,
+    false,
+    '原地更新必须保留用户此前取消显示的脚本按钮状态',
+  );
+
+  // 5. 本地开发实时监听版防误覆写：改为导出文件
+  let fallbackTriggered = false;
+  const devInstallRes = await updaterMod.installUpdatedScriptObject(validated.obj, validRawText, nextVer, {
+    api: { ...mockTreeApi, getId: () => versionMod.TIANYI_DEV_SCRIPT_ID },
+    downloadFallback: () => {
+      fallbackTriggered = true;
+    },
+  });
+  assert.equal(devInstallRes.mode, 'download');
+  assert.equal(fallbackTriggered, true);
 });

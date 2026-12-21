@@ -20,6 +20,27 @@
             <div class="tianyi-brand-text">
               <div class="tianyi-title-row">
                 <h2 class="tianyi-title tianyi-serif">司天监 · 因果敕令</h2>
+                <span class="tianyi-version-tag">v{{ TIANYI_VERSION }}</span>
+                <button
+                  v-if="store.updateBadgeLevel > 0 && store.updateInfo.manifest"
+                  type="button"
+                  class="tianyi-update-chip"
+                  :class="{ 'is-urgent': store.updateBadgeLevel === 2 }"
+                  :title="`发现新版本 v${store.updateInfo.manifest.latest}（当前 v${TIANYI_VERSION}），点击查看并更新`"
+                  @click="jumpToUpdateSection"
+                >
+                  <i class="fa-solid fa-arrow-up-from-bracket"></i>
+                  <span>{{ store.updateBadgeLevel === 2 ? '需更新' : '新版' }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="tianyi-ver-check-btn"
+                  :disabled="store.updateChecking || store.updateApplying"
+                  title="检查 GitHub / jsDelivr 线上最新版本"
+                  @click="handleManualCheckUpdate"
+                >
+                  {{ store.updateChecking ? '检查中…' : '检查更新' }}
+                </button>
                 <span class="tianyi-status-pill" :class="statusPillClass">
                   <span class="status-dot"></span>
                   {{ statusPillText }}
@@ -49,6 +70,40 @@
             </button>
           </div>
         </header>
+
+        <!-- 手动检查更新轻量反馈条 -->
+        <div
+          v-if="store.manualUpdateBanner && store.manualUpdateBanner.text"
+          class="tianyi-update-inline"
+          :class="{
+            'is-info': store.manualUpdateBanner.kind === 'info',
+            'is-ok': store.manualUpdateBanner.kind === 'ok',
+            'is-warn': store.manualUpdateBanner.kind === 'warn',
+            'is-urgent': store.manualUpdateBanner.kind === 'urgent',
+          }"
+          role="status"
+          aria-live="polite"
+        >
+          <span class="tianyi-update-inline-text">{{ store.manualUpdateBanner.text }}</span>
+          <div class="tianyi-update-inline-actions">
+            <button
+              v-if="store.manualUpdateBanner.showAction"
+              type="button"
+              class="mini-btn is-primary"
+              @click="jumpToUpdateSection"
+            >
+              前往更新
+            </button>
+            <button
+              type="button"
+              class="inline-close-btn"
+              title="关闭提示"
+              @click="store.clearManualUpdateBanner()"
+            >
+              <i class="fa-solid fa-xmark"></i>
+            </button>
+          </div>
+        </div>
 
         <!-- 认知模式双态切换区 -->
         <section v-if="store.hasActiveChat" class="tianyi-mode-section">
@@ -117,6 +172,11 @@
           >
             <i class="fa-solid fa-sliders"></i>
             <span>天枢设置</span>
+            <span
+              v-if="store.updateBadgeLevel > 0"
+              class="tab-update-dot"
+              :class="{ 'is-urgent': store.updateBadgeLevel === 2 }"
+            ></span>
           </button>
         </nav>
 
@@ -681,6 +741,21 @@
                 </label>
               </div>
 
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">显示快捷栏「打开天意面板」脚本按钮</div>
+                  <div class="setting-hint">与酒馆助手脚本卡片按钮同步，取消后刷新页面不会再自动恢复</div>
+                </div>
+                <label class="tiny-switch">
+                  <input
+                    type="checkbox"
+                    :checked="store.isScriptButtonVisible"
+                    @change="onToggleScriptButton"
+                  />
+                  <span class="tiny-track"></span>
+                </label>
+              </div>
+
               <div class="maintenance-btns">
                 <button type="button" class="mini-btn" @click="store.resetSealPosition()">
                   <i class="fa-solid fa-location-crosshairs"></i>
@@ -707,6 +782,120 @@
                 </template>
               </div>
             </div>
+
+            <!-- 设置块 4：版本与自动更新（免口令一键原地无损升级） -->
+            <div ref="updateSectionRef" class="setting-group">
+              <div class="setting-group-title">
+                <i class="fa-solid fa-cloud-arrow-down"></i>
+                <span>版本与自动更新</span>
+              </div>
+              <p class="setting-group-desc">
+                自动从 GitHub（失败自动切换 jsDelivr 镜像）检查版本号与公告，绝不静默覆写；发现新版本后可免口令一键原地无损更新（保留全部设置与天机阁预设）。
+              </p>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">开启定时自动检查更新</div>
+                  <div class="setting-hint">{{ updateStatusSummary }}</div>
+                </div>
+                <div class="update-row-controls">
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    :disabled="store.updateChecking || store.updateApplying"
+                    @click="handleManualCheckUpdate"
+                  >
+                    <i class="fa-solid fa-rotate"></i>
+                    <span>{{ store.updateChecking ? '检查中…' : '立即检查' }}</span>
+                  </button>
+                  <label class="tiny-switch" title="每小时最多检查一次版本号与公告">
+                    <input
+                      type="checkbox"
+                      :checked="store.globalStore.autoCheckUpdate"
+                      @change="onToggleAutoCheckUpdate"
+                    />
+                    <span class="tiny-track"></span>
+                  </label>
+                </div>
+              </div>
+
+              <!-- 新版本或作者公告卡片 -->
+              <div
+                v-if="showUpdateCard"
+                class="update-card"
+                :class="{ 'is-urgent': store.updateInfo.urgent }"
+              >
+                <div class="update-card-head">
+                  <div>
+                    <div class="update-card-title">{{ updateCardTitle }}</div>
+                    <div class="update-card-sub">{{ updateCardSubtitle }}</div>
+                  </div>
+                </div>
+
+                <div v-if="store.updateInfo.announcement" class="update-ann-box">
+                  <div class="update-box-label">更新公告</div>
+                  <div class="update-ann-text">{{ store.updateInfo.announcement }}</div>
+                </div>
+
+                <div
+                  v-if="store.updateInfo.hasNewer && store.updateInfo.manifest?.notes?.length"
+                  class="update-notes-box"
+                >
+                  <div class="update-box-label">本版更新内容</div>
+                  <ul class="update-notes-list">
+                    <li v-for="(note, idx) in store.updateInfo.manifest.notes" :key="idx">
+                      {{ note }}
+                    </li>
+                  </ul>
+                </div>
+
+                <div v-if="store.updateInfo.hasNewer" class="update-card-actions">
+                  <button
+                    type="button"
+                    class="seal-submit-btn update-apply-btn"
+                    :disabled="store.updateApplying"
+                    @click="store.applyOneClickUpdate()"
+                  >
+                    <i class="fa-solid fa-cloud-arrow-down"></i>
+                    <span>{{ store.updateApplying ? '正在更新…' : `一键更新至 v${store.updateInfo.manifest?.latest}` }}</span>
+                  </button>
+
+                  <a
+                    class="mini-btn update-link-btn"
+                    :href="store.updateInfo.manifest?.url || TIANYI_UPDATE_CONFIG.releasePageUrl"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    <i class="fa-solid fa-arrow-up-right-from-square"></i>
+                    <span>前往发布页</span>
+                  </a>
+
+                  <button
+                    v-if="!store.updateInfo.urgent && !store.updateInfo.ignored"
+                    type="button"
+                    class="mini-btn"
+                    :disabled="store.updateApplying"
+                    @click="store.ignoreCurrentUpdate()"
+                  >
+                    忽略此版本
+                  </button>
+                </div>
+              </div>
+
+              <!-- 一键更新执行进度 / 结果条 -->
+              <div
+                v-if="store.updateApplyStatus && store.updateApplyStatus.text"
+                class="update-apply-status"
+                :class="{
+                  'is-info': store.updateApplyStatus.kind === 'info',
+                  'is-ok': store.updateApplyStatus.kind === 'ok',
+                  'is-warn': store.updateApplyStatus.kind === 'warn',
+                  'is-err': store.updateApplyStatus.kind === 'err',
+                }"
+              >
+                {{ store.updateApplyStatus.text }}
+              </div>
+            </div>
           </div>
         </main>
       </div>
@@ -723,8 +912,11 @@ import {
   PACING_META_MAP,
 } from '../schema';
 import { useTianyiStore } from '../store';
+import { formatUpdateTime, sanitizeUpdateText } from '../updater';
+import { TIANYI_UPDATE_CONFIG, TIANYI_VERSION } from '../version';
 
 const store = useTianyiStore();
+const updateSectionRef = ref<HTMLElement | null>(null);
 
 const PACING_CLASS_MAP: Record<DecreePacing, string> = {
   gradual: 'pacing-gradual',
@@ -966,6 +1158,85 @@ function onToggleConfirmBlock(e: Event): void {
 function onToggleFloatingSeal(e: Event): void {
   store.setShowFloatingSeal((e.target as HTMLInputElement).checked);
 }
+
+function onToggleScriptButton(e: Event): void {
+  store.setScriptButtonVisible((e.target as HTMLInputElement).checked);
+}
+
+function onToggleAutoCheckUpdate(e: Event): void {
+  store.setAutoCheckUpdate((e.target as HTMLInputElement).checked);
+}
+
+function handleManualCheckUpdate(): void {
+  void store.checkForUpdates({ manual: true });
+}
+
+function jumpToUpdateSection(): void {
+  store.activeTab = 'settings';
+  nextTick(() => {
+    try {
+      updateSectionRef.value?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    } catch {
+      // 忽略滚动异常
+    }
+  });
+}
+
+const showUpdateCard = computed(() =>
+  Boolean(store.updateInfo.manifest && (store.updateInfo.hasNewer || store.updateInfo.announcement)),
+);
+
+const updateStatusSummary = computed(() => {
+  const info = store.updateInfo;
+  const s = info.store;
+  const m = info.manifest;
+  let txt = `当前 v${TIANYI_VERSION}`;
+  if (store.updateChecking) {
+    txt += ' · 正在检查…';
+  } else if (s.error && Number(s.checkedAt || 0) > Number(s.okAt || 0)) {
+    txt += ` · 上次检查失败（${sanitizeUpdateText(s.error, 140)}）`;
+  } else if (m && info.hasNewer) {
+    txt += ` · 线上最新 v${m.latest}（来源：${s.source || '-'}）`;
+  } else if (m && s.okAt) {
+    txt += ` · 已是最新（${formatUpdateTime(s.okAt)} 检查 · 来源：${s.source || '-'}）`;
+  } else {
+    txt += ' · 尚未检查';
+  }
+  if (!store.globalStore.autoCheckUpdate) {
+    txt += ' · 自动检查已关闭';
+  }
+  return txt;
+});
+
+const updateCardTitle = computed(() => {
+  const info = store.updateInfo;
+  const m = info.manifest;
+  if (!m) return '';
+  if (!info.hasNewer) return '作者更新公告';
+  return info.urgent ? `建议尽快更新至 v${m.latest}` : `发现新版本 v${m.latest}`;
+});
+
+const updateCardSubtitle = computed(() => {
+  const info = store.updateInfo;
+  const m = info.manifest;
+  if (!m) return '';
+  if (!info.hasNewer) return `当前 v${TIANYI_VERSION} · 已是最新版本`;
+  if (info.urgent) return `当前 v${TIANYI_VERSION} 低于安全基线 v${m.minSafe}，建议立即升级`;
+  if (info.ignored) return `当前 v${TIANYI_VERSION} · 已忽略此版本，仍可随时点击下方按钮更新`;
+  return m.package
+    ? `当前 v${TIANYI_VERSION} · 支持免口令一键原地无损更新，或前往发布页手动下载`
+    : `当前 v${TIANYI_VERSION} · 请前往发布页下载最新脚本文件`;
+});
+
+// 打开面板或切换至设置页时，同步酒馆助手中脚本按钮的实时可见状态
+watch(
+  () => [store.isModalOpen, store.activeTab] as const,
+  ([open, tab]) => {
+    if (open && tab === 'settings') {
+      store.syncScriptButtonStateFromTavern();
+    }
+  },
+);
 
 function askPurgeWb(): void {
   confirmingPurgeWb.value = true;
@@ -2055,6 +2326,250 @@ async function confirmPurgeWb(): Promise<void> {
   gap: 8px;
   padding-top: 10px;
   border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+/* 版本与自动更新样式 */
+.tianyi-version-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--c-primary);
+  background: rgba(216, 179, 101, 0.12);
+  border: 1px solid rgba(216, 179, 101, 0.28);
+}
+
+.tianyi-update-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(69, 178, 141, 0.55);
+  background: rgba(69, 178, 141, 0.18);
+  color: #82e8c5;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.tianyi-update-chip:hover {
+  background: rgba(69, 178, 141, 0.28);
+}
+
+.tianyi-update-chip.is-urgent {
+  border-color: rgba(222, 91, 84, 0.7);
+  background: rgba(222, 91, 84, 0.22);
+  color: #ffaaa5;
+}
+
+.tianyi-ver-check-btn {
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--c-border);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--c-text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.tianyi-ver-check-btn:hover:not(:disabled) {
+  border-color: var(--c-primary);
+  color: var(--c-primary-strong);
+}
+
+.tianyi-ver-check-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.tianyi-update-inline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 16px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--c-border);
+  background: rgba(216, 179, 101, 0.09);
+  color: var(--c-text);
+}
+
+.tianyi-update-inline.is-ok {
+  background: rgba(69, 178, 141, 0.14);
+  color: #9bf0d1;
+}
+
+.tianyi-update-inline.is-warn {
+  background: rgba(224, 159, 62, 0.14);
+  color: #f3c87b;
+}
+
+.tianyi-update-inline.is-urgent {
+  background: rgba(222, 91, 84, 0.18);
+  color: #ffb1ac;
+}
+
+.tianyi-update-inline-text {
+  min-width: 0;
+  word-break: break-word;
+}
+
+.tianyi-update-inline-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.inline-close-btn {
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.75;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.inline-close-btn:hover {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.tab-update-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #45b28d;
+  box-shadow: 0 0 6px rgba(69, 178, 141, 0.8);
+}
+
+.tab-update-dot.is-urgent {
+  background: #e2514a;
+  box-shadow: 0 0 7px rgba(226, 81, 74, 0.9);
+}
+
+.update-row-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.update-card {
+  margin-top: 10px;
+  padding: 12px 13px;
+  border-radius: 10px;
+  border: 1px solid rgba(216, 179, 101, 0.35);
+  background: rgba(13, 14, 19, 0.72);
+}
+
+.update-card.is-urgent {
+  border-color: rgba(222, 91, 84, 0.65);
+  background: rgba(45, 16, 16, 0.45);
+}
+
+.update-card-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--c-primary-strong);
+}
+
+.update-card.is-urgent .update-card-title {
+  color: #ffb1ac;
+}
+
+.update-card-sub {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--c-text-muted);
+}
+
+.update-ann-box,
+.update-notes-box {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.update-box-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--c-text-secondary);
+  margin-bottom: 4px;
+}
+
+.update-ann-text {
+  font-size: 12px;
+  color: var(--c-text);
+  white-space: pre-wrap;
+  line-height: 1.55;
+}
+
+.update-notes-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--c-text);
+  line-height: 1.6;
+}
+
+.update-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.update-apply-btn {
+  padding: 6px 13px;
+  font-size: 12px;
+}
+
+.update-link-btn {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.update-apply-status {
+  margin-top: 10px;
+  padding: 8px 11px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  border: 1px solid var(--c-border);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--c-text-secondary);
+}
+
+.update-apply-status.is-ok {
+  border-color: rgba(69, 178, 141, 0.5);
+  background: rgba(69, 178, 141, 0.13);
+  color: #8ee8c8;
+}
+
+.update-apply-status.is-warn {
+  border-color: rgba(224, 159, 62, 0.5);
+  background: rgba(224, 159, 62, 0.13);
+  color: #f3c87b;
+}
+
+.update-apply-status.is-err {
+  border-color: rgba(222, 91, 84, 0.55);
+  background: rgba(222, 91, 84, 0.15);
+  color: #ffb1ac;
 }
 
 /* 弹窗进出场动效 */

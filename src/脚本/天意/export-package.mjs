@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -12,7 +13,7 @@ const distJsPath = path.resolve(rootDir, 'dist/天意/index.js');
 const outputDir = path.resolve(rootDir, 'releases/天意');
 const nodeRequire = createRequire(import.meta.url);
 
-function loadTemplateModule() {
+function loadTemplateModules() {
   const cache = new Map();
   const sandbox = { console, Date, Math, JSON, Object, Array, Set, Map, Boolean, String, Number, RegExp, z };
   sandbox.globalThis = sandbox;
@@ -41,6 +42,7 @@ function loadTemplateModule() {
   return {
     schema: loadTs('./schema.ts'),
     tpl: loadTs('./worldbook-template.ts'),
+    version: loadTs('./version.ts'),
   };
 }
 
@@ -124,7 +126,7 @@ function convertToSillyTavernWorldbookJson(entries) {
 fs.mkdirSync(outputDir, { recursive: true });
 
 // 1. 生成静态参考版《天意（外挂用）.json》世界书
-const { schema, tpl } = loadTemplateModule();
+const { schema, tpl, version } = loadTemplateModules();
 const referenceEntries = tpl.buildTianyiWorldbookEntries({
   enabled: true,
   awarenessMode: 'unknown',
@@ -136,20 +138,31 @@ const wbOutPath = path.join(outputDir, '天意（外挂用）.json');
 fs.writeFileSync(wbOutPath, JSON.stringify(stWorldbookJson, null, 2) + '\n', 'utf8');
 console.info(`[天意打包] 已生成参考世界书: ${wbOutPath}`);
 
-// 2. 生成本地开发实时监听版酒馆脚本 JSON
+// 2. 生成本地开发实时监听版酒馆脚本 JSON（符合酒馆助手完整 Script 结构）
 const SCRIPT_INFO_TEXT = [
-  '【天意 · 因果律外挂】',
+  `【天意 · 因果律外挂 v${version.TIANYI_VERSION}】`,
   '- 单脚本即插即用，完全不依赖 MVU，不占用状态栏或聊天世界书，与任何带前端界面的角色卡零冲突。',
   '- 添加天意条目后自动创建《天意（外挂用）》并挂载至当前角色的次要（附加）世界书，兼容各类剧情推进与总结扩展；无启用天意时自动休眠解绑，零 Token 消耗。',
   '- 支持切换「user 可知模式」与「user 不可知模式」，以及「顺水推舟 / 天命速成 / 既成天道」三档演化力度。',
+  '- 支持自动检查版本与免口令一键原地无损更新（GitHub / jsDelivr 多源切换 + SHA-256 完整性校验）。',
 ].join('\n');
 
 const devScriptJson = {
-  id: 'e58c9b12-71a4-4d3f-9a28-7c4e1b90f5a1',
+  type: 'script',
+  enabled: true,
   name: '天意（本地开发实时监听）',
+  id: version.TIANYI_DEV_SCRIPT_ID,
   content: "import 'http://localhost:5500/dist/天意/index.js';",
   info: SCRIPT_INFO_TEXT,
-  buttons: [{ name: '打开天意面板', visible: true }],
+  button: {
+    enabled: true,
+    buttons: [{ name: '打开天意面板', visible: true }],
+  },
+  data: {},
+  export_with: {
+    data: false,
+    button: true,
+  },
 };
 const devScriptPath = path.join(outputDir, '天意-酒馆脚本（本地开发实时监听）.json');
 fs.writeFileSync(devScriptPath, JSON.stringify(devScriptJson, null, 2) + '\n', 'utf8');
@@ -162,15 +175,61 @@ if (!fs.existsSync(distJsPath)) {
 }
 
 const bundledJs = fs.readFileSync(distJsPath, 'utf8');
+const versionedContent = `// @tianyi-version ${version.TIANYI_VERSION}\n${bundledJs}`;
 const standaloneScriptJson = {
-  id: 'b74a2d90-63f1-4c8e-8b15-2f9d0e4c8a32',
-  name: '天意',
-  content: bundledJs,
+  type: 'script',
+  enabled: true,
+  name: version.TIANYI_SCRIPT_NAME,
+  id: version.TIANYI_SCRIPT_ID,
+  content: versionedContent,
   info: SCRIPT_INFO_TEXT,
-  buttons: [{ name: '打开天意面板', visible: true }],
+  button: {
+    enabled: true,
+    buttons: [{ name: '打开天意面板', visible: true }],
+  },
+  data: {},
+  export_with: {
+    data: false,
+    button: true,
+  },
 };
 const standaloneScriptPath = path.join(outputDir, '天意-酒馆脚本（一键导入版）.json');
-fs.writeFileSync(standaloneScriptPath, JSON.stringify(standaloneScriptJson, null, 2) + '\n', 'utf8');
+const standaloneSerialized = JSON.stringify(standaloneScriptJson, null, 2) + '\n';
+fs.writeFileSync(standaloneScriptPath, standaloneSerialized, 'utf8');
+
+const packageBytes = Buffer.from(standaloneSerialized, 'utf8');
+const packageSha256 = crypto.createHash('sha256').update(packageBytes).digest('hex');
 console.info(
-  `[天意打包] 已生成单文件一键导入脚本: ${standaloneScriptPath} (${Buffer.byteLength(bundledJs)} 字节)`,
+  `[天意打包] 已生成单文件一键导入脚本: ${standaloneScriptPath} (${packageBytes.length} 字节, sha256=${packageSha256.slice(0, 12)}...)`,
 );
+
+// 4. 生成/更新自动更新清单 releases/天意/update.json
+const updateManifestPath = path.join(outputDir, 'update.json');
+let existingManifest = {};
+if (fs.existsSync(updateManifestPath)) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(updateManifestPath, 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      existingManifest = parsed;
+    }
+  } catch {
+    existingManifest = {};
+  }
+}
+
+const updateManifest = {
+  latest: version.TIANYI_VERSION,
+  minSafe: typeof existingManifest.minSafe === 'string' ? existingManifest.minSafe : '',
+  url: version.TIANYI_UPDATE_CONFIG.releasePageUrl,
+  notes: [...version.TIANYI_RELEASE_NOTES],
+  notice: typeof existingManifest.notice === 'string' ? existingManifest.notice : '',
+  announcementPath: typeof existingManifest.announcementPath === 'string' ? existingManifest.announcementPath : '',
+  package: {
+    path: version.TIANYI_UPDATE_CONFIG.packagePath,
+    size: packageBytes.length,
+    sha256: packageSha256,
+  },
+};
+
+fs.writeFileSync(updateManifestPath, JSON.stringify(updateManifest, null, 2) + '\n', 'utf8');
+console.info(`[天意打包] 已生成自动更新清单: ${updateManifestPath} (latest=v${updateManifest.latest})`);
