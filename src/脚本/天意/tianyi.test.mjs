@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -698,4 +699,30 @@ test('免口令一键更新校验与原地无损覆写：防篡改防降级、�
   });
   assert.equal(devInstallRes.mode, 'download');
   assert.equal(fallbackTriggered, true);
+});
+
+test('构建产物与 releases/天意/update.json 的 SHA-256 完整一致且含版本标记与跨重载更新机制', () => {
+  const pkgPath = path.resolve(rootDir, versionMod.TIANYI_UPDATE_CONFIG.packagePath);
+  const manifestPath = path.resolve(rootDir, versionMod.TIANYI_UPDATE_CONFIG.manifestPath);
+  const distPath = path.resolve(rootDir, 'dist/天意/index.js');
+
+  assert.equal(fs.existsSync(distPath), true, 'dist/天意/index.js 必须存在');
+  assert.equal(fs.existsSync(pkgPath), true, '一键导入版 JSON 必须存在');
+  assert.equal(fs.existsSync(manifestPath), true, 'update.json 必须存在');
+
+  const distJs = fs.readFileSync(distPath, 'utf8');
+  assert.equal(distJs.includes(versionMod.TIANYI_VERSION_MARKER), true, '打包产物必须保留版本标记');
+
+  const pkgBytes = fs.readFileSync(pkgPath);
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  const actualSha = crypto.createHash('sha256').update(pkgBytes).digest('hex');
+
+  assert.equal(manifest.latest, versionMod.TIANYI_VERSION);
+  assert.equal(manifest.package.size, pkgBytes.length);
+  assert.equal(manifest.package.sha256, actualSha);
+
+  const pkgObj = JSON.parse(pkgBytes.toString('utf8'));
+  assert.equal(pkgObj.id, versionMod.TIANYI_SCRIPT_ID);
+  assert.equal(updaterMod.extractContentVersion(pkgObj.content), versionMod.TIANYI_VERSION);
+  assert.equal(pkgObj.content.includes('pendingUpgrade'), true, '一键导入包必须包含跨重载提示机制');
 });
