@@ -383,3 +383,320 @@ test('一键导入版打包产物在沙盒中可正常启动、挂载 UI 并注�
     for (const id of intervals) clearInterval(id);
   }
 });
+
+test('按角色卡禁用功能：清空残留中转书、取消智绘姬勾选、隐藏悬浮球、拦截聊天事件并支持切换自动恢复', async () => {
+  const pkgPath = path.resolve(rootDir, version.FANWORK_UPDATE_CONFIG.packagePath);
+  const pkgObj = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+
+  const noop = () => {};
+  const elementsById = new Map();
+  const createFakeEl = (tag = 'div') => {
+    const attrs = new Map();
+    const classes = new Set();
+    const el = {
+      tagName: tag.toUpperCase(),
+      _id: '',
+      get id() {
+        return this._id;
+      },
+      set id(val) {
+        this._id = String(val || '');
+        if (this._id) elementsById.set(this._id, this);
+      },
+      get className() {
+        return Array.from(classes).join(' ');
+      },
+      set className(val) {
+        classes.clear();
+        for (const c of String(val || '').split(/\s+/).filter(Boolean)) classes.add(c);
+      },
+      style: { setProperty: noop, removeProperty: noop },
+      dataset: {},
+      innerHTML: '',
+      textContent: '',
+      value: '',
+      checked: false,
+      disabled: false,
+      parentNode: null,
+      children: [],
+      appendChild(child) {
+        if (child && typeof child === 'object') {
+          child.parentNode = this;
+          this.children.push(child);
+        }
+        return child;
+      },
+      removeChild(child) {
+        if (child && child._id) elementsById.delete(child._id);
+        return child;
+      },
+      remove() {
+        if (this._id) elementsById.delete(this._id);
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k) {
+        return attrs.has(k) ? attrs.get(k) : '';
+      },
+      removeAttribute(k) {
+        attrs.delete(k);
+      },
+      hasAttribute(k) {
+        return attrs.has(k);
+      },
+      addEventListener: noop,
+      removeEventListener: noop,
+      closest: () => null,
+      focus: noop,
+      blur: noop,
+      click: noop,
+      scrollIntoView: noop,
+      querySelector: () => createFakeEl('div'),
+      querySelectorAll: () => [],
+      classList: {
+        add(...xs) {
+          for (const x of xs) if (x) classes.add(x);
+        },
+        remove(...xs) {
+          for (const x of xs) classes.delete(x);
+        },
+        toggle(x, force) {
+          if (force === undefined) {
+            if (classes.has(x)) { classes.delete(x); return false; }
+            classes.add(x); return true;
+          }
+          if (force) classes.add(x);
+          else classes.delete(x);
+          return Boolean(force);
+        },
+        contains: x => classes.has(x),
+      },
+    };
+    return el;
+  };
+
+  const fakeDoc = {
+    head: createFakeEl('head'),
+    body: createFakeEl('body'),
+    documentElement: createFakeEl('html'),
+    getElementById: id => elementsById.get(id) ?? null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: tag => createFakeEl(tag),
+    createDocumentFragment: () => createFakeEl('fragment'),
+    addEventListener: noop,
+    removeEventListener: noop,
+  };
+
+  const storageMap = new Map();
+  let readyCb = null;
+  let pagehideCb = null;
+  const eventHandlers = new Map();
+  const jq = arg => {
+    if (typeof arg === 'function') {
+      readyCb = arg;
+      return;
+    }
+    return {
+      on(ev, fn) {
+        if (ev === 'pagehide') pagehideCb = fn;
+      },
+      off: noop,
+    };
+  };
+
+  const RELAY_BOOK_NAME = '【同人图鉴_动态绿灯】';
+  const relayWrites = [];
+  let activeCharacterId = 0;
+  const characters = [
+    { name: '日常原创卡', avatar: 'daily_oc.png' },
+    { name: '同人综漫卡', avatar: 'fanwork_mix.png' },
+  ];
+  const stContext = {
+    get characterId() {
+      return activeCharacterId;
+    },
+    characters,
+    chat: [{ is_user: false, mes: '普通原创日常剧情' }],
+    extensionSettings: {
+      'st-chatu8': {
+        worldBookConfig: {
+          worldBookSelections: [RELAY_BOOK_NAME, '其他世界书'],
+          savedSelections: { [RELAY_BOOK_NAME]: true, 其他世界书: true },
+          worldEntrySelections: { [RELAY_BOOK_NAME]: { '0': false, '1': true } },
+          savedEntrySelections: { [RELAY_BOOK_NAME]: { '0': false, '1': true } },
+        },
+        knowledgeBaseConfig: {
+          enabled: true,
+          worldBookSelections: [RELAY_BOOK_NAME],
+          savedSelections: { [RELAY_BOOK_NAME]: true },
+          worldEntrySelections: { [RELAY_BOOK_NAME]: { '0': false, '1': true } },
+          savedEntrySelections: { [RELAY_BOOK_NAME]: { '0': false, '1': true } },
+        },
+      },
+    },
+    saveSettingsDebounced: noop,
+  };
+
+  const timers = new Set();
+  const intervals = new Set();
+  const sandbox = {
+    console: { log: noop, info: noop, warn: noop, error: noop },
+    setTimeout: (fn, ms) => {
+      const id = setTimeout(() => {
+        timers.delete(id);
+        fn();
+      }, ms);
+      timers.add(id);
+      return id;
+    },
+    clearTimeout: id => {
+      timers.delete(id);
+      clearTimeout(id);
+    },
+    setInterval: (fn, ms) => {
+      const id = setInterval(fn, ms);
+      intervals.add(id);
+      return id;
+    },
+    clearInterval: id => {
+      intervals.delete(id);
+      clearInterval(id);
+    },
+    Promise,
+    Map,
+    Set,
+    URL,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    Uint32Array,
+    DataView,
+    ArrayBuffer,
+    Object,
+    Array,
+    RegExp,
+    Date,
+    Math,
+    JSON,
+    Error,
+    TypeError,
+    Number,
+    String,
+    Boolean,
+    performance: { now: () => 0 },
+    document: fakeDoc,
+    localStorage: {
+      getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => { storageMap.set(k, String(v)); },
+      removeItem: k => { storageMap.delete(k); },
+    },
+    $: jq,
+    SillyTavern: { getContext: () => stContext },
+    getWorldbookNames: () => [RELAY_BOOK_NAME],
+    createOrReplaceWorldbook: async (name, entries) => {
+      relayWrites.push({ name, entries });
+    },
+    eventOn: (ev, fn) => {
+      if (!eventHandlers.has(ev)) eventHandlers.set(ev, []);
+      eventHandlers.get(ev).push(fn);
+      return { stop: noop, fn };
+    },
+    tavern_events: {
+      MESSAGE_RECEIVED: 'MESSAGE_RECEIVED',
+      MESSAGE_SENT: 'MESSAGE_SENT',
+      MESSAGE_EDITED: 'MESSAGE_EDITED',
+      MESSAGE_SWIPED: 'MESSAGE_SWIPED',
+      MESSAGE_DELETED: 'MESSAGE_DELETED',
+      CHAT_CHANGED: 'CHAT_CHANGED',
+    },
+    getButtonEvent: name => `button:${name}`,
+    toastr: { info: noop, success: noop, warning: noop, error: noop },
+    addEventListener: noop,
+    removeEventListener: noop,
+  };
+  sandbox.window = sandbox;
+  sandbox.parent = sandbox;
+  sandbox.top = sandbox;
+  sandbox.globalThis = sandbox;
+
+  const emitEvent = ev => {
+    for (const fn of (eventHandlers.get(ev) || [])) fn();
+  };
+
+  try {
+    vm.runInNewContext(pkgObj.content, sandbox, { filename: 'fanwork-atlas.bundle.js' });
+    readyCb();
+    await new Promise(resolve => setTimeout(resolve, 30));
+
+    const api = sandbox.FanworkAtlasAPI;
+    const floatBtn = elementsById.get('st_fanwork_greenlight_v1_float');
+    assert.ok(floatBtn, '悬浮球必须已挂载');
+    assert.equal(api.getActiveCardScope().key, 'char:daily_oc.png');
+    assert.equal(api.isCurrentCardDisabled(), false);
+
+    // 1) 在当前非同人角色卡启用「在此角色卡禁用」
+    assert.equal(api.setCurrentCardDisabled(true), true);
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    assert.equal(api.isCurrentCardDisabled(), true);
+    assert.deepEqual(JSON.parse(JSON.stringify(api.getDisabledCards())), [{ key: 'char:daily_oc.png', label: '日常原创卡' }]);
+    assert.equal(floatBtn.classList.contains('mode-hidden'), true, '禁用本卡后应自动隐藏悬浮球');
+
+    assert.ok(relayWrites.length >= 1, '禁用本卡时应立即清空已有中转世界书');
+    const lastWrite = relayWrites[relayWrites.length - 1];
+    assert.equal(lastWrite.name, RELAY_BOOK_NAME);
+    assert.equal(lastWrite.entries.length, 1, '清空后的中转书应仅保留 uid:0 禁用说明条目');
+    assert.equal(lastWrite.entries[0].enabled, false);
+    assert.match(lastWrite.entries[0].name, /已禁用/);
+
+    const wbc = stContext.extensionSettings['st-chatu8'].worldBookConfig;
+    const kbc = stContext.extensionSettings['st-chatu8'].knowledgeBaseConfig;
+    assert.equal(wbc.worldBookSelections.includes(RELAY_BOOK_NAME), false, '应取消智绘姬世界书勾选');
+    assert.equal(wbc.savedSelections[RELAY_BOOK_NAME], false, '应取消智绘姬 savedSelections 勾选');
+    assert.deepEqual(JSON.parse(JSON.stringify(wbc.worldEntrySelections[RELAY_BOOK_NAME])), { '0': false }, '应清空智绘姬条目白名单');
+    assert.equal(kbc.worldBookSelections.includes(RELAY_BOOK_NAME), false, '应取消智绘姬知识库勾选');
+    assert.deepEqual(JSON.parse(JSON.stringify(kbc.worldEntrySelections[RELAY_BOOK_NAME])), { '0': false }, '应清空智绘姬知识库条目白名单');
+
+    // 校验持久化配置
+    const persistedCfg = JSON.parse(storageMap.get('st_fanwork_greenlight_cfg_v1') || '{}');
+    assert.equal(persistedCfg.disabledCards['char:daily_oc.png'], '日常原创卡');
+
+    // 2) 本卡禁用期间收到聊天事件：彻底拦截，不触发任何写书
+    const writesBeforeMsgs = relayWrites.length;
+    emitEvent('MESSAGE_RECEIVED');
+    emitEvent('MESSAGE_EDITED');
+    await new Promise(resolve => setTimeout(resolve, 320));
+    assert.equal(relayWrites.length, writesBeforeMsgs, '本卡禁用期间聊天事件不得触发扫描或写书');
+
+    // 3) 切换至另一张未禁用角色卡：自动恢复悬浮球显示
+    activeCharacterId = 1;
+    emitEvent('CHAT_CHANGED');
+    assert.equal(api.isCurrentCardDisabled(), false);
+    assert.equal(floatBtn.classList.contains('mode-hidden'), false, '切回正常角色卡应自动恢复悬浮球');
+
+    // 4) 切回已禁用角色卡：再次自动隐藏悬浮球并保持智绘姬取消勾选
+    activeCharacterId = 0;
+    emitEvent('CHAT_CHANGED');
+    assert.equal(api.isCurrentCardDisabled(), true);
+    assert.equal(floatBtn.classList.contains('mode-hidden'), true, '切回已禁用角色卡应再次自动隐藏悬浮球');
+    await new Promise(resolve => setTimeout(resolve, 220));
+    assert.equal(wbc.worldBookSelections.includes(RELAY_BOOK_NAME), false);
+
+    // 5) 解除当前角色卡禁用：恢复正常状态
+    assert.equal(api.setCurrentCardDisabled(false), true);
+    assert.equal(api.isCurrentCardDisabled(), false);
+    assert.deepEqual(JSON.parse(JSON.stringify(api.getDisabledCards())), []);
+    assert.equal(floatBtn.classList.contains('mode-hidden'), false, '解除禁用后悬浮球应立即恢复');
+
+    // 6) 未打开任何角色卡时拒绝按卡禁用
+    activeCharacterId = null;
+    assert.equal(api.setCurrentCardDisabled(true, { silent: true }), false);
+    assert.deepEqual(JSON.parse(JSON.stringify(api.getDisabledCards())), []);
+  } finally {
+    if (typeof pagehideCb === 'function') pagehideCb();
+    for (const id of timers) clearTimeout(id);
+    for (const id of intervals) clearInterval(id);
+  }
+});

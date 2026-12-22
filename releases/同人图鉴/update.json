@@ -1,15 +1,16 @@
 {
-  "latest": "3.3.2",
+  "latest": "3.4.0",
   "minSafe": "",
   "url": "https://github.com/Ice-wilderness/SillyTavern-Helper/tree/main/releases/%E5%90%8C%E4%BA%BA%E5%9B%BE%E9%89%B4",
   "notes": [
-    "修复已是最新版本时顶栏「⬆ 新版」按钮因 CSS !important 优先级覆盖仍持续显示的样式问题"
+    "新增「在此角色卡禁用」功能：在非同人角色卡或群聊中可一键彻底停用扫描、自动清空中转世界书、取消智绘姬联动勾选并自动隐藏悬浮球，切回同人卡后自动恢复",
+    "在状态页顶部与设置页新增按角色卡禁用管理入口，支持跨角色卡查看与随时解除禁用，并可选禁用时是否自动隐藏悬浮球"
   ],
   "notice": "",
   "announcementPath": "",
   "package": {
     "path": "releases/同人图鉴/同人图鉴-酒馆脚本（一键导入版）.json",
-    "size": 364395,
-    "sha256": "b203ecf572c704cf3fe7c0ca905a0ade3727888574bf04bd4308bc6facdac411"
+    "size": 380167,
+    "sha256": "2d321ff57c9d989edb6c5afd2f4485d491c5598880e1dd4c47b68baee07413a4"
   }
 }

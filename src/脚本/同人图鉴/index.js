@@ -75,6 +75,8 @@ import {
     autoCheckScriptUpdate: true, // 自动定时检查脚本更新（每小时最多一次，只提醒不静默覆盖）
     cardBlockedIds: {},     // 按角色卡隔离排除角色：{ [cardKey]: string[] }
     cardBlockedWorks: {},   // 按角色卡隔离排除整部作品：{ [cardKey]: string[] }
+    disabledCards: {},      // 按角色卡彻底禁用同人图鉴：{ [cardKey]: cardLabel }
+    hideFloatOnDisabledCard: true, // 在已禁用的角色卡自动隐藏悬浮球，减少非同人卡游玩干扰
     manifestUrl: DEFAULT_MANIFEST_URL,
     legacyPinnedIndices: [],// 仅用于从 v1.4 自动迁移一次
     enableOutfits: true,    // 启用独立服装区
@@ -724,6 +726,26 @@ import {
           }
           return out;
         })(parsed.cardBlockedWorks),
+        disabledCards: ((rawMap) => {
+          const out = {};
+          if (Array.isArray(rawMap)) {
+            for (const k of rawMap) {
+              if (typeof k === 'string' && k.trim()) out[k.trim()] = k.trim();
+            }
+          } else if (rawMap && typeof rawMap === 'object') {
+            for (const [k, v] of Object.entries(rawMap)) {
+              const key = String(k || '').trim();
+              if (!key) continue;
+              if (v === true) out[key] = key;
+              else if (typeof v === 'string' && v.trim()) out[key] = v.trim();
+              else if (v && typeof v === 'object' && v.disabled !== false) {
+                out[key] = String(v.label || key).trim() || key;
+              }
+            }
+          }
+          return out;
+        })(parsed.disabledCards),
+        hideFloatOnDisabledCard: parsed.hideFloatOnDisabledCard !== false,
         manifestUrl: (typeof parsed.manifestUrl === 'string' && parsed.manifestUrl.trim() && parsed.manifestUrl.trim() !== LEGACY_CLOUD_MANIFEST_URL)
           ? parsed.manifestUrl.trim()
           : DEFAULT_MANIFEST_URL,
@@ -1484,6 +1506,113 @@ import {
   function isWritingCardScope() {
     const sc = getActiveCardScope();
     return cfg.blockScopeMode !== 'global' && sc.isCard;
+  }
+
+  function getDisabledCardMap() {
+    if (!cfg.disabledCards || typeof cfg.disabledCards !== 'object' || Array.isArray(cfg.disabledCards)) {
+      cfg.disabledCards = {};
+    }
+    return cfg.disabledCards;
+  }
+
+  function isCardDisabled(scope = getActiveCardScope()) {
+    if (!scope || !scope.isCard || !scope.key) return false;
+    const map = getDisabledCardMap();
+    if (!map[scope.key]) return false;
+    if (scope.label && map[scope.key] !== scope.label) {
+      map[scope.key] = scope.label;
+    }
+    return true;
+  }
+
+  function isCurrentCardDisabled() {
+    return isCardDisabled(getActiveCardScope());
+  }
+
+  function getDisabledCardEntries() {
+    const map = getDisabledCardMap();
+    return Object.entries(map)
+      .filter(([k, v]) => Boolean(k && v))
+      .map(([key, label]) => ({ key, label: String(label || key) }));
+  }
+
+  function setCardDisabledByKey(cardKey, label, disabled, opts = {}) {
+    const key = String(cardKey || '').trim();
+    if (!key || key === '__global__') return false;
+    const map = getDisabledCardMap();
+    const curScope = getActiveCardScope();
+    const isCurrent = Boolean(curScope.isCard && curScope.key === key);
+    const displayLabel = String(label || (isCurrent ? curScope.label : '') || map[key] || key).trim();
+    const prevDisabled = Boolean(map[key]);
+    if (disabled) {
+      map[key] = displayLabel;
+    } else {
+      delete map[key];
+    }
+    saveCfg();
+    if (isCurrent) {
+      invalidateScanCaches();
+      lastSyncSig = '';
+      if (disabled) {
+        lastMatched = [];
+        lastMatchedOutfits = [];
+        lastBlockedFloorHits = [];
+        activeBatchMode = false;
+        activeSelIds.clear();
+        updatePanelUI(true);
+        runSync(true, `本卡禁用：${displayLabel}`);
+        if (!opts.silent) {
+          const hideTip = cfg.hideFloatOnDisabledCard !== false
+            ? '（悬浮球已隐藏，可从魔棒扩展菜单或脚本按钮「图鉴绿灯」重新打开）'
+            : '（已停用扫描与智绘姬联动）';
+          showToast(`⛔ 已在「${displayLabel}」禁用同人图鉴${hideTip}`);
+        }
+      } else {
+        updatePanelUI(true);
+        runSync(true, `本卡恢复启用：${displayLabel}`);
+        if (!opts.silent && prevDisabled) {
+          showToast(`🟢 已在「${displayLabel}」重新启用同人图鉴`);
+        }
+      }
+    } else {
+      updatePanelUI(true);
+      if (!opts.silent) {
+        showToast(disabled ? `⛔ 已将「${displayLabel}」加入禁用列表` : `🟢 已解除「${displayLabel}」的禁用状态`);
+      }
+    }
+    return true;
+  }
+
+  function setCurrentCardDisabled(disabled, opts = {}) {
+    const sc = getActiveCardScope();
+    if (!sc.isCard) {
+      if (!opts.silent) {
+        showToast('请先打开具体角色卡或群聊，再设置按角色卡禁用', true);
+      }
+      return false;
+    }
+    return setCardDisabledByKey(sc.key, sc.label, Boolean(disabled), opts);
+  }
+
+  function clearAllDisabledCards(opts = {}) {
+    const map = getDisabledCardMap();
+    const count = Object.keys(map).length;
+    if (count === 0) return 0;
+    const wasCurrentDisabled = isCurrentCardDisabled();
+    cfg.disabledCards = {};
+    saveCfg();
+    if (wasCurrentDisabled) {
+      invalidateScanCaches();
+      lastSyncSig = '';
+      updatePanelUI(true);
+      runSync(true, '全部解除角色卡禁用');
+    } else {
+      updatePanelUI(true);
+    }
+    if (!opts.silent) {
+      showToast(`🟢 已解除全部 ${count} 张角色卡的禁用状态`);
+    }
+    return count;
   }
 
   function getTargetBlockedIds() {
@@ -3840,19 +3969,28 @@ import {
   }
 
   // -------------------- 写入固定绿灯中转世界书 --------------------
-  function buildRelayWorldbookEntries(items, outfitItems = [], contentMap = null, outfitContentMap = null) {
+  function buildRelayWorldbookEntries(items, outfitItems = [], contentMap = null, outfitContentMap = null, opts = null) {
     const nowStr = new Date().toLocaleTimeString();
-    const statusText = [
-      `【同人图鉴·动态绿灯中转书 ${SCRIPT_VERSION}】由酒馆助手脚本自动维护。`,
-      `环境：${isTauriTavern ? 'TT酒馆' : '标准酒馆'} | 词库：${records.length} 人 / ${workCatalog.length} 部作品 / ${outfits.length} 件服饰 | 最近同步：${nowStr}`,
-      `当前生效绿灯角色（${items.length} 人）：${items.map((x) => x.name).join('、') || '无'}`,
-      `当前生效服装区（${outfitItems.length} 件）：${outfitItems.map((x) => x.name).join('、') || '无'}`,
-    ].join('\n');
+    const disabledCardLabel = opts && opts.disabledCardLabel ? String(opts.disabledCardLabel) : '';
+    const statusText = disabledCardLabel
+      ? [
+          `【同人图鉴·动态绿灯中转书 ${SCRIPT_VERSION}】当前角色卡「${disabledCardLabel}」已禁用同人图鉴。`,
+          `环境：${isTauriTavern ? 'TT酒馆' : '标准酒馆'} | 最近同步：${nowStr}`,
+          '已自动清空所有绿灯角色与服装条目并取消智绘姬联动，切回其他角色卡后自动恢复。',
+        ].join('\n')
+      : [
+          `【同人图鉴·动态绿灯中转书 ${SCRIPT_VERSION}】由酒馆助手脚本自动维护。`,
+          `环境：${isTauriTavern ? 'TT酒馆' : '标准酒馆'} | 词库：${records.length} 人 / ${workCatalog.length} 部作品 / ${outfits.length} 件服饰 | 最近同步：${nowStr}`,
+          `当前生效绿灯角色（${items.length} 人）：${items.map((x) => x.name).join('、') || '无'}`,
+          `当前生效服装区（${outfitItems.length} 件）：${outfitItems.map((x) => x.name).join('、') || '无'}`,
+        ].join('\n');
 
     const entries = [
       {
         uid: 0,
-        name: `【状态】动态绿灯中转（当前 ${items.length} 人）`,
+        name: disabledCardLabel
+          ? `【状态】本角色卡已禁用同人图鉴（${disabledCardLabel}）`
+          : `【状态】动态绿灯中转（当前 ${items.length} 人）`,
         enabled: false,
         strategy: {
           type: 'selective',
@@ -3999,10 +4137,24 @@ import {
     }, delay);
   }
 
-  function applySelectionContainer(container, bookName, activeUids, autoSelectBook, disabledUids = [0], forceUids = new Set()) {
+  function applySelectionContainer(container, bookName, activeUids, autoSelectBook, disabledUids = [0], forceUids = new Set(), unselectBook = false) {
     if (!container || typeof container !== 'object') return false;
     let changed = purgeLegacy9VolBloat(container) > 0;
-    if (autoSelectBook) {
+    if (unselectBook) {
+      for (const selKey of ['savedSelections', 'worldBookSelections']) {
+        if (Array.isArray(container[selKey])) {
+          if (container[selKey].includes(bookName)) {
+            container[selKey] = container[selKey].filter((x) => x !== bookName);
+            changed = true;
+          }
+        } else if (container[selKey] && typeof container[selKey] === 'object') {
+          if (container[selKey][bookName] === true) {
+            container[selKey][bookName] = false;
+            changed = true;
+          }
+        }
+      }
+    } else if (autoSelectBook) {
       for (const selKey of ['savedSelections', 'worldBookSelections']) {
         if (Array.isArray(container[selKey])) {
           if (!container[selKey].includes(bookName)) {
@@ -4026,6 +4178,9 @@ import {
     const nextKeys = Object.keys(nextMap);
 
     for (const entKey of ['savedEntrySelections', 'worldEntrySelections']) {
+      if (unselectBook && (!container[entKey] || typeof container[entKey] !== 'object' || !(bookName in container[entKey]))) {
+        continue;
+      }
       if (!container[entKey] || typeof container[entKey] !== 'object') {
         container[entKey] = {};
       }
@@ -4045,12 +4200,19 @@ import {
     return changed;
   }
 
-  function syncChatu8Whitelist(entries) {
+  function syncChatu8Whitelist(entries, opts = null) {
     const ctx = getSTContext();
     const found = findChatu8Config(ctx);
-    if (!found) return '未检测到智绘姬配置（若已安装，请先打开一次智绘姬设置）';
+    const disableBook = Boolean(opts && opts.disableBook);
+    if (!found) {
+      return disableBook
+        ? '本卡已禁用（未检测到智绘姬配置）'
+        : '未检测到智绘姬配置（若已安装，请先打开一次智绘姬设置）';
+    }
 
-    const activeEntries = entries.filter((e) => e && e.enabled && !(e.name && e.name.includes('【状态】')));
+    const activeEntries = disableBook
+      ? []
+      : entries.filter((e) => e && e.enabled && !(e.name && e.name.includes('【状态】')));
     const activeUids = activeEntries.map((e) => e.uid);
     const forceUids = new Set(
       activeEntries
@@ -4058,28 +4220,33 @@ import {
         .map((e) => e.uid)
     );
     const disabledUids = entries
-      .filter((e) => e && (!e.enabled || (e.name && e.name.includes('【状态】'))))
+      .filter((e) => e && (disableBook || !e.enabled || (e.name && e.name.includes('【状态】'))))
       .map((e) => e.uid);
+    if (disabledUids.length === 0) disabledUids.push(0);
     const targets = [];
     let anyChanged = false;
     if (found.conf.worldBookConfig) {
-      if (applySelectionContainer(found.conf.worldBookConfig, RELAY_BOOK_NAME, activeUids, cfg.autoSelectBook, disabledUids, forceUids)) anyChanged = true;
+      if (applySelectionContainer(found.conf.worldBookConfig, RELAY_BOOK_NAME, activeUids, !disableBook && cfg.autoSelectBook, disabledUids, forceUids, disableBook)) anyChanged = true;
       targets.push('世界书');
     }
-    if (cfg.syncKnowledgeBase && found.conf.knowledgeBaseConfig) {
+    if ((disableBook || cfg.syncKnowledgeBase) && found.conf.knowledgeBaseConfig) {
       if (applySelectionContainer(
         found.conf.knowledgeBaseConfig,
         RELAY_BOOK_NAME,
         activeUids,
-        cfg.autoSelectBook && Boolean(found.conf.knowledgeBaseConfig.enabled),
+        !disableBook && cfg.autoSelectBook && Boolean(found.conf.knowledgeBaseConfig.enabled),
         disabledUids,
         forceUids,
+        disableBook,
       )) anyChanged = true;
       targets.push('知识库');
     }
     // 内存中的智绘姬白名单已即时生效；仅当白名单 UID 确有变化时才延后 2.5s 落盘，彻底避免 100MB settings.json 频繁阻塞主线程
     if (anyChanged) {
       scheduleSTSettingsPersist(ctx, 2500);
+    }
+    if (disableBook) {
+      return `已停用联动 [${found.key}]（${targets.join('+')} · 已取消中转书勾选${anyChanged ? '' : ' · 零变更免写盘'}）`;
     }
     return `已联动 [${found.key}]（${targets.join('+')} · 白名单 ${activeUids.length} 条${anyChanged ? '' : ' · 零变更免写盘'}）`;
   }
@@ -4155,6 +4322,17 @@ import {
 
   // 毫秒级乐观刷新：点击排除/恢复/锁定后 < 3ms 立刻刷新面板，550ms 后合并执行一次后台写书，连续点选零卡顿！
   function applyQuickFilterUpdate(reason, opts = {}) {
+    const activeScope = getActiveCardScope();
+    if (isCardDisabled(activeScope)) {
+      lastMatched = [];
+      lastMatchedOutfits = [];
+      lastBlockedFloorHits = [];
+      activeBatchMode = false;
+      activeSelIds.clear();
+      updatePanelUI();
+      showToast(`⛔ 已保存「${reason}」，但当前角色卡「${activeScope.label}」已禁用同人图鉴（不写入中转书）`);
+      return;
+    }
     const canNarrow = opts.canNarrowInMemory !== false;
     const delay = typeof opts.delay === 'number' ? opts.delay : (canNarrow ? 550 : 220);
     const { out: merged, seen } = buildPinnedMergedList();
@@ -4224,6 +4402,107 @@ import {
       }
       return;
     }
+
+    const activeScope = getActiveCardScope();
+    if (isCardDisabled(activeScope)) {
+      const disabledSig = `__CARD_DISABLED__:${activeScope.key}`;
+      const isExplicitManualScan = Boolean(
+        force && (reason === '手动点击扫描' || reason === '仪表条快捷扫描')
+      );
+      lastMatched = [];
+      lastMatchedOutfits = [];
+      lastBlockedFloorHits = [];
+      activeBatchMode = false;
+      activeSelIds.clear();
+
+      if (!force && lastSyncSig === disabledSig) {
+        updatePanelUI();
+        return;
+      }
+
+      syncing = true;
+      const myChatEpoch = chatSessionEpoch;
+      const t0 = Date.now();
+      try {
+        if (lastSyncSig === disabledSig && isExplicitManualScan) {
+          lastDiag = {
+            ...lastDiag,
+            trigger: reason,
+            time: new Date().toLocaleTimeString(),
+            costMs: Date.now() - t0,
+            msgCount: 0,
+            floorIds: [],
+            skippedGreeting: false,
+            rawLen: 0,
+            cleanLen: 0,
+            preview: '',
+            worldbookStatus: `当前角色卡「${activeScope.label}」已禁用同人图鉴（已清空中转书）`,
+            skippedNoChange: true,
+          };
+          updatePanelUI();
+          showToast(`⛔ 当前角色卡「${activeScope.label}」已禁用同人图鉴，如需扫描请先重新启用`);
+          return;
+        }
+
+        const entries = buildRelayWorldbookEntries([], [], null, null, {
+          disabledCardLabel: activeScope.label,
+        });
+        let wbStatus = `当前角色卡「${activeScope.label}」已禁用（未写入中转书）`;
+        const existingBooks = typeof getWorldbookNames === 'function' ? getWorldbookNames() : null;
+        const shouldClearBook = !Array.isArray(existingBooks) || existingBooks.includes(RELAY_BOOK_NAME);
+        if (shouldClearBook) {
+          await writeRelayWorldbook(entries);
+          wbStatus = `当前角色卡「${activeScope.label}」已禁用 · 已清空 ${RELAY_BOOK_NAME}（0 条绿灯）`;
+        }
+        if (isDestroyed || myChatEpoch !== chatSessionEpoch) return;
+        const chatu8Msg = syncChatu8Whitelist(entries, { disableBook: true });
+        if (isDestroyed || myChatEpoch !== chatSessionEpoch) return;
+
+        lastSyncSig = disabledSig;
+        lastDiag = {
+          ...lastDiag,
+          trigger: reason,
+          time: new Date().toLocaleTimeString(),
+          costMs: Date.now() - t0,
+          msgCount: 0,
+          floorIds: [],
+          skippedGreeting: false,
+          rawLen: 0,
+          cleanLen: 0,
+          preview: '',
+          worldbookStatus: wbStatus,
+          chatu8Status: chatu8Msg,
+          skippedNoChange: false,
+        };
+        updatePanelUI();
+        if (isExplicitManualScan) {
+          showToast(`⛔ 当前角色卡「${activeScope.label}」已禁用同人图鉴，如需扫描请先重新启用`);
+        }
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        lastDiag = {
+          ...lastDiag,
+          trigger: reason,
+          time: new Date().toLocaleTimeString(),
+          costMs: Date.now() - t0,
+          worldbookStatus: `停用中转书异常：${msg}`,
+        };
+        updatePanelUI();
+      } finally {
+        syncing = false;
+        if (pendingResync) {
+          const nextReason = pendingReason;
+          const nextForce = pendingForce;
+          const nextOpts = pendingOpts;
+          pendingResync = false;
+          pendingForce = false;
+          pendingOpts = null;
+          scheduleSync(120, nextReason, nextForce, nextOpts);
+        }
+      }
+      return;
+    }
+
     if (!cfg.enabled && !force) return;
     if (records.length === 0 && !force) {
       updatePanelUI();
@@ -6723,6 +7002,90 @@ import {
         padding-top: 4px;
       }
 
+      /* 按角色卡禁用横幅与快捷栏 */
+      #${FLOAT_ID}.card-disabled {
+        opacity: 0.52;
+      }
+      #${FLOAT_ID}.card-disabled:hover {
+        opacity: 0.9;
+      }
+      #${MODAL_ID} .fg-onair-dot.disabled {
+        background: #94a3b8 !important;
+        box-shadow: none !important;
+      }
+      #${MODAL_ID} .fg-disabled-banner {
+        display: none;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+        padding: 8px 16px;
+        font-size: 12px;
+        font-weight: 700;
+        border-bottom: 1.5px solid var(--fg-blk-bd, #fca5a5);
+        background: var(--fg-blk-bg, #fef2f2);
+        color: var(--fg-blk-tx, #991b1b);
+      }
+      #${MODAL_ID} .fg-disabled-banner.show {
+        display: flex;
+      }
+      #${MODAL_ID} .fg-card-scope-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        padding: 9px 12px;
+        border-radius: 12px;
+        background: var(--fg-card);
+        border: 1.5px solid var(--fg-border);
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+      }
+      #${MODAL_ID} .fg-card-scope-bar.disabled {
+        background: var(--fg-blk-bg, #fef2f2);
+        border-color: var(--fg-blk-bd, #fca5a5);
+      }
+      #${MODAL_ID} .fg-card-scope-meta {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        flex-wrap: wrap;
+        min-width: 0;
+        font-size: 12.5px;
+        color: var(--fg-text);
+      }
+      #${MODAL_ID} .fg-card-scope-name {
+        font-weight: 800;
+        max-width: 260px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      #${MODAL_ID} .fg-card-state-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 1px 8px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 800;
+        border: 1px solid var(--fg-border);
+      }
+      #${MODAL_ID} .fg-card-state-badge.on {
+        background: var(--fg-green-bg);
+        color: var(--fg-green-tx);
+        border-color: var(--fg-green-bd);
+      }
+      #${MODAL_ID} .fg-card-state-badge.off {
+        background: var(--fg-blk-bg, #fef2f2);
+        color: var(--fg-blk-tx, #991b1b);
+        border-color: var(--fg-blk-bd, #fca5a5);
+      }
+      #${MODAL_ID} .fg-card-state-badge.neutral {
+        background: var(--fg-card-soft);
+        color: var(--fg-muted);
+      }
+
     `;
     topDoc.head.appendChild(style);
   }
@@ -7083,10 +7446,22 @@ import {
           <button id="fg_script_upd_inline_close" class="fg-btn xs sec" type="button" title="关闭提示">✕</button>
         </div>
       </div>
+      <div id="fg_card_disabled_banner" class="fg-disabled-banner" role="status" aria-live="polite">
+        <span id="fg_card_disabled_banner_txt">⛔ 已在当前角色卡禁用同人图鉴（不扫描正文、不写入中转书、已取消智绘姬联动）</span>
+        <button id="fg_card_enable_banner_btn" class="fg-btn xs green" type="button">✅ 在此卡重新启用</button>
+      </div>
 
       <div class="fg-body">
         <!-- TAB 1: 实时状态 -->
         <div class="fg-pane active" data-pane="status">
+          <div id="fg_card_scope_bar" class="fg-card-scope-bar">
+            <div class="fg-card-scope-meta">
+              <span>🎴 当前角色卡：</span>
+              <span id="fg_card_scope_name" class="fg-card-scope-name">未打开角色卡</span>
+              <span id="fg_card_state_badge" class="fg-card-state-badge neutral">全局视图</span>
+            </div>
+            <button id="fg_card_disable_toggle" class="fg-btn sm warn-soft" type="button" title="在非同人角色卡游玩时一键彻底禁用同人图鉴，防止扫描、悬浮球与智绘姬联动干扰">🚫 在此角色卡禁用</button>
+          </div>
           <div class="fg-kpi-grid">
             <button id="fg_kpi_btn_works" class="fg-kpi" type="button" title="点击直达作品与角色库">
               <span class="fg-kpi-label">01 / 角色库 ›</span>
@@ -7482,6 +7857,29 @@ import {
             </div>
           </div>
 
+          <div id="fg_card_disable_section" class="fg-card">
+            <div class="fg-row" style="flex-wrap:wrap;gap:6px;margin-bottom:6px;">
+              <strong id="fg_disabled_cards_title">🎴 按角色卡禁用（防非同人卡干扰 · 0 张）</strong>
+              <button id="fg_disabled_cards_clear" class="fg-btn sm sec" type="button" style="display:none;">全部解除</button>
+            </div>
+            <div class="fg-muted" style="margin-bottom:8px;">
+              在非同人角色卡中启用「在此角色卡禁用」后，本卡将完全停止正文扫描、自动清空中转世界书并取消智绘姬联动勾选；切回其他同人角色卡时自动恢复正常。
+            </div>
+            <div style="display:flex;flex-direction:column;gap:7px;margin-bottom:8px;font-size:12.5px;">
+              <label id="fg_card_disable_chk_wrap" style="display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:700;">
+                <input id="fg_card_disable_chk" type="checkbox" />
+                <span id="fg_card_disable_chk_label">在此角色卡禁用同人图鉴</span>
+              </label>
+              <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+                <input id="fg_hide_float_disabled" type="checkbox" />
+                <span>在已禁用的角色卡自动隐藏悬浮球（仍可从酒馆魔棒扩展菜单或脚本按钮「图鉴绿灯」重新打开）</span>
+              </label>
+            </div>
+            <div id="fg_disabled_cards_chips" class="fg-chips">
+              <span class="fg-muted">暂无已禁用的角色卡</span>
+            </div>
+          </div>
+
           <div class="fg-card">
             <div class="fg-card-hd"><span>🔬 性能诊断探针（120Hz / 10万词库排查）</span></div>
             <div class="fg-row" style="gap:6px;flex-wrap:wrap;margin-top:6px;">
@@ -7526,6 +7924,7 @@ import {
               <li><b>多维筛选找角色</b>：作品广场支持按<b>大类 / 子风格 / 地区 / 年代 / 大系列</b>筛选；点「直接搜角色」支持按<b>性别 + 发色 + 瞳色</b>任意组合筛选全库角色。</li>
               <li><b>作品内细分筛选与皮肤折叠（新）</b>：进入支持细分规则的热门大作（随云端词库持续扩充，按阵营 / 势力 / 学院 / 乐队 / 职阶 / 国度等专属维度分类）后，角色列表顶部会自动出现细分胶囊栏；点「🧬 折叠皮肤」可将同角色多形态或换装收纳为一栏，点击即可展开挑选。</li>
               <li><b>独立服装区</b>：默认关闭正文自动触发防误触，每件衣服支持点「详情」展开查看完整发送提示词并一键复制，也可点「穿上 / 脱下」常驻中转。</li>
+              <li><b>按角色卡禁用（防非同人卡干扰）</b>：在「状态」页顶部或「设置」页点击「🚫 在此角色卡禁用」，即可在当前非同人角色卡或群聊中彻底停用扫描、清空中转世界书、取消智绘姬白名单勾选并自动隐藏悬浮球；切换回同人角色卡时自动恢复，禁用期间也可随时从魔棒扩展菜单或脚本按钮「图鉴绿灯」打开面板一键重新启用。</li>
               <li><b>DIY 修改与自建 OC</b>：任意角色可点「✏️ DIY」修改触发词或画图设定，也能点「＋ 自建DIY」捏原创角色；所有 DIY 独立保存，云端更新词库不会覆盖。</li>
             </ul>
           </div>
@@ -7618,6 +8017,20 @@ import {
       scriptUpdater.onAutoCheckChanged(cfg.autoCheckScriptUpdate, { silent: true });
     });
     modal.querySelector('#fg_quick_scan').addEventListener('click', () => { invalidateScanCaches(); runSync(true, '手动点击扫描'); });
+    modal.querySelector('#fg_card_enable_banner_btn')?.addEventListener('click', () => { setCurrentCardDisabled(false); });
+    modal.querySelector('#fg_card_disable_toggle')?.addEventListener('click', () => {
+      setCurrentCardDisabled(!isCurrentCardDisabled());
+    });
+    modal.querySelector('#fg_card_disable_chk')?.addEventListener('change', (e) => {
+      const ok = setCurrentCardDisabled(Boolean(e.target.checked));
+      if (!ok) e.target.checked = false;
+    });
+    modal.querySelector('#fg_hide_float_disabled')?.addEventListener('change', (e) => {
+      cfg.hideFloatOnDisabledCard = Boolean(e.target.checked);
+      saveCfg();
+      updatePanelUI();
+    });
+    modal.querySelector('#fg_disabled_cards_clear')?.addEventListener('click', () => { clearAllDisabledCards(); });
     modal.querySelector('#fg_guide_back')?.addEventListener('click', () => switchToTab(lastNonGuideTab || 'status'));
 
     function switchToTab(tabName) {
@@ -7631,8 +8044,15 @@ import {
       const isLive = skinId === 'prichan-live';
       const bTitle = modal.querySelector('#fg_brand_title');
       if (bTitle) bTitle.textContent = '同人图鉴';
+      const cardDisabled = isCurrentCardDisabled();
       const bSub = modal.querySelector('#fg_brand_sub');
-      if (bSub) bSub.textContent = `ON AIR · ATLAS ${SCRIPT_VERSION}`;
+      if (bSub) {
+        bSub.textContent = cardDisabled
+          ? `DISABLED ON CARD · ATLAS ${SCRIPT_VERSION}`
+          : `ON AIR · ATLAS ${SCRIPT_VERSION}`;
+      }
+      const onAirDot = modal.querySelector('.fg-onair-dot');
+      if (onAirDot) onAirDot.classList.toggle('disabled', cardDisabled);
       const floatEl = topDoc.getElementById(FLOAT_ID);
       if (floatEl) floatEl.classList.toggle('skin-subtle', !isLive);
       const pwrBtn = modal.querySelector('#fg_power_quick');
@@ -7669,8 +8089,12 @@ import {
       applySkinVisuals();
       updatePanelUI();
       if (cfg.enabled) {
-        showToast('🟢 已恢复自动绿灯扫描');
-        runSync(true, '顶栏恢复扫描');
+        if (isCurrentCardDisabled()) {
+          showToast('🟢 已恢复全局自动扫描（当前角色卡仍处于本卡禁用状态）');
+        } else {
+          showToast('🟢 已恢复自动绿灯扫描');
+          runSync(true, '顶栏恢复扫描');
+        }
       } else {
         showToast('⏸ 已暂停自动扫描（手动中转与服装区仍可操作）');
       }
@@ -9653,20 +10077,40 @@ import {
   }
 
   function updatePanelUI(forceFull = false) {
+    const scNowGlobal = getActiveCardScope();
+    const cardDisabledNow = isCardDisabled(scNowGlobal);
+    const skinNowForFloat = getSkinObj(cfg.skin).id;
+
     const floatBtn = topDoc.getElementById(FLOAT_ID);
     if (floatBtn) {
       const cnt = lastMatched.length;
-      const idleCls = (records.length === 0 || cnt === 0) ? ' idle' : '';
+      const hideForDisabled = cardDisabledNow && cfg.hideFloatOnDisabledCard !== false;
+      const effFloatMode = hideForDisabled ? 'hidden' : cfg.floatMode;
+      const idleCls = (cardDisabledNow || records.length === 0 || cnt === 0) ? ' idle' : '';
+      const disabledCls = cardDisabledNow ? ' card-disabled' : '';
       const darkCls = cfg.theme === 'dark' ? ' dark' : '';
-      floatBtn.className = `mode-${cfg.floatMode}${idleCls}${darkCls}`;
+      const skinCls = skinNowForFloat !== 'prichan-live' ? ' skin-subtle' : '';
+      floatBtn.className = `mode-${effFloatMode}${idleCls}${disabledCls}${darkCls}${skinCls}`;
       floatBtn.style.top = `${cfg.floatTopPct}%`;
-      if (cfg.floatMode === 'pill') {
-        floatBtn.textContent = records.length === 0 ? '⚪ 导入图鉴' : (cnt > 0 ? `🟢 图鉴 ${cnt}` : '⚪ 图鉴 0');
-      } else if (cfg.floatMode === 'edge') {
-        floatBtn.textContent = cnt > 0 ? String(cnt) : '‹';
+      if (effFloatMode === 'pill') {
+        if (cardDisabledNow) floatBtn.textContent = '⛔ 本卡已禁用';
+        else floatBtn.textContent = records.length === 0 ? '⚪ 导入图鉴' : (cnt > 0 ? `🟢 图鉴 ${cnt}` : '⚪ 图鉴 0');
+      } else if (effFloatMode === 'edge') {
+        floatBtn.textContent = cardDisabledNow ? '⊘' : (cnt > 0 ? String(cnt) : '‹');
       } else {
         floatBtn.textContent = '';
       }
+      floatBtn.title = cardDisabledNow
+        ? `同人图鉴 · 已在角色卡「${scNowGlobal.label}」禁用（点击打开面板可随时重新启用）`
+        : '同人图鉴 · 绿灯联动（可上下拖动，或在面板彻底隐藏）';
+    }
+
+    const menuItem = topDoc.getElementById(MENU_ITEM_ID);
+    if (menuItem) {
+      const iconEl = menuItem.querySelector('i');
+      const labelEl = menuItem.querySelector('span');
+      if (iconEl) iconEl.style.color = cardDisabledNow ? '#94a3b8' : '#16a34a';
+      if (labelEl) labelEl.textContent = cardDisabledNow ? '同人图鉴 · 本卡已禁用' : '同人图鉴 · 绿灯联动';
     }
 
     const modal = topDoc.getElementById(MODAL_ID);
@@ -9746,7 +10190,103 @@ import {
     const bTitleEl = modal.querySelector('#fg_brand_title');
     if (bTitleEl) bTitleEl.textContent = '同人图鉴';
     const bSubEl = modal.querySelector('#fg_brand_sub');
-    if (bSubEl) bSubEl.textContent = `ON AIR · ATLAS ${SCRIPT_VERSION}`;
+    if (bSubEl) {
+      bSubEl.textContent = cardDisabledNow
+        ? `DISABLED ON CARD · ATLAS ${SCRIPT_VERSION}`
+        : `ON AIR · ATLAS ${SCRIPT_VERSION}`;
+    }
+    const onAirDotEl = modal.querySelector('.fg-onair-dot');
+    if (onAirDotEl) onAirDotEl.classList.toggle('disabled', cardDisabledNow);
+
+    const disabledBanner = modal.querySelector('#fg_card_disabled_banner');
+    const disabledBannerTxt = modal.querySelector('#fg_card_disabled_banner_txt');
+    if (disabledBanner) {
+      disabledBanner.classList.toggle('show', cardDisabledNow);
+      if (disabledBannerTxt && cardDisabledNow) {
+        disabledBannerTxt.textContent = `⛔ 已在角色卡「${scNowGlobal.label}」禁用同人图鉴（不扫描正文、不写入中转书、已取消智绘姬联动）`;
+      }
+    }
+
+    const cardScopeBar = modal.querySelector('#fg_card_scope_bar');
+    const cardScopeName = modal.querySelector('#fg_card_scope_name');
+    const cardStateBadge = modal.querySelector('#fg_card_state_badge');
+    const cardDisableToggle = modal.querySelector('#fg_card_disable_toggle');
+    if (cardScopeBar) cardScopeBar.classList.toggle('disabled', cardDisabledNow);
+    if (cardScopeName) {
+      cardScopeName.textContent = scNowGlobal.isCard ? scNowGlobal.label : '未打开角色卡';
+      cardScopeName.title = scNowGlobal.label;
+    }
+    if (cardStateBadge) {
+      if (!scNowGlobal.isCard) {
+        cardStateBadge.className = 'fg-card-state-badge neutral';
+        cardStateBadge.textContent = '未打开角色卡';
+      } else if (cardDisabledNow) {
+        cardStateBadge.className = 'fg-card-state-badge off';
+        cardStateBadge.textContent = '⛔ 本卡已禁用';
+      } else {
+        cardStateBadge.className = 'fg-card-state-badge on';
+        cardStateBadge.textContent = '🟢 本卡生效中';
+      }
+    }
+    if (cardDisableToggle) {
+      cardDisableToggle.disabled = !scNowGlobal.isCard;
+      if (!scNowGlobal.isCard) {
+        cardDisableToggle.className = 'fg-btn sm sec';
+        cardDisableToggle.textContent = '未打开角色卡';
+        cardDisableToggle.title = '请先打开具体角色卡或群聊，再设置按角色卡禁用';
+      } else if (cardDisabledNow) {
+        cardDisableToggle.className = 'fg-btn sm green';
+        cardDisableToggle.textContent = '✅ 在此角色卡启用';
+        cardDisableToggle.title = `恢复在角色卡「${scNowGlobal.label}」中运行同人图鉴`;
+      } else {
+        cardDisableToggle.className = 'fg-btn sm warn-soft';
+        cardDisableToggle.textContent = '🚫 在此角色卡禁用';
+        cardDisableToggle.title = `在角色卡「${scNowGlobal.label}」中彻底禁用同人图鉴（不扫描、清空中转书、取消智绘姬联动、自动隐藏悬浮球）`;
+      }
+    }
+
+    const disabledList = getDisabledCardEntries();
+    const disabledTitle = modal.querySelector('#fg_disabled_cards_title');
+    if (disabledTitle) {
+      disabledTitle.textContent = `🎴 按角色卡禁用（防非同人卡干扰 · ${disabledList.length} 张）`;
+    }
+    const disabledClearBtn = modal.querySelector('#fg_disabled_cards_clear');
+    if (disabledClearBtn) {
+      disabledClearBtn.style.display = disabledList.length > 0 ? 'inline-block' : 'none';
+    }
+    const cardDisableChk = modal.querySelector('#fg_card_disable_chk');
+    const cardDisableChkLabel = modal.querySelector('#fg_card_disable_chk_label');
+    if (cardDisableChk) {
+      cardDisableChk.disabled = !scNowGlobal.isCard;
+      cardDisableChk.checked = cardDisabledNow;
+    }
+    if (cardDisableChkLabel) {
+      cardDisableChkLabel.textContent = scNowGlobal.isCard
+        ? `在此角色卡禁用同人图鉴（当前：${scNowGlobal.label}）`
+        : '在此角色卡禁用同人图鉴（请先打开具体角色卡或群聊）';
+    }
+    setChk('#fg_hide_float_disabled', cfg.hideFloatOnDisabledCard !== false);
+
+    const disabledChips = modal.querySelector('#fg_disabled_cards_chips');
+    if (disabledChips) {
+      disabledChips.innerHTML = '';
+      if (disabledList.length === 0) {
+        disabledChips.innerHTML = '<span class="fg-muted">暂无已禁用的角色卡（在非同人角色卡中点击「🚫 在此角色卡禁用」，即可彻底避免扫描、悬浮球与智绘姬联动干扰）</span>';
+      } else {
+        for (const item of disabledList) {
+          const isCur = Boolean(scNowGlobal.isCard && scNowGlobal.key === item.key);
+          const chip = topDoc.createElement('span');
+          chip.className = 'fg-chip blk';
+          chip.style.cursor = 'pointer';
+          chip.title = `点击解除角色卡「${item.label}」的禁用状态`;
+          chip.innerHTML = `⛔ ${escapeHtml(item.label)}${isCur ? ' <span class="fg-floor-tag">当前</span>' : ''} ↺`;
+          chip.addEventListener('click', () => {
+            setCardDisabledByKey(item.key, item.label, false);
+          });
+          disabledChips.appendChild(chip);
+        }
+      }
+    }
     const kTot = modal.querySelector('#fg_kpi_total');
     if (kTot) kTot.textContent = records.length.toLocaleString();
     const kAct = modal.querySelector('#fg_kpi_active');
@@ -10057,7 +10597,9 @@ import {
       if (lastMatched.length === 0) {
         if (activeDetail) { activeDetail.style.display = 'none'; activeDetail.innerHTML = ''; activeDetail.removeAttribute('data-idx'); }
         chips.className = 'fg-chips';
-        chips.innerHTML = '<span class="fg-muted">当前未命中角色（中转书保持零误触空状态）</span>';
+        chips.innerHTML = cardDisabledNow
+          ? `<span class="fg-muted">⛔ 当前角色卡「${escapeHtml(scNowGlobal.label)}」已禁用同人图鉴（不扫描正文、中转书已清空、已取消智绘姬联动）</span>`
+          : '<span class="fg-muted">当前未命中角色（中转书保持零误触空状态）</span>';
       } else if (!isGroupedView) {
         // 平铺模式：每个胶囊直接附带作品微标，详情框固定在下方展开
         chips.className = 'fg-chips';
@@ -10564,14 +11106,31 @@ import {
       } catch {}
     };
     if (typeof tavern_events !== 'undefined') {
-      listen(tavern_events.MESSAGE_RECEIVED, () => { invalidateScanCaches(); scheduleSync(200, '收到AI回复'); });
+      listen(tavern_events.MESSAGE_RECEIVED, () => {
+        if (isCurrentCardDisabled()) return;
+        invalidateScanCaches();
+        scheduleSync(200, '收到AI回复');
+      });
       listen(tavern_events.MESSAGE_SENT, () => {
+        if (isCurrentCardDisabled()) return;
         invalidateScanCaches();
         if (cfg.scanRole === 'all') scheduleSync(200, '发送消息');
       });
-      listen(tavern_events.MESSAGE_EDITED, () => { invalidateScanCaches(); scheduleSync(250, '编辑消息'); });
-      listen(tavern_events.MESSAGE_SWIPED, () => { invalidateScanCaches(); scheduleSync(250, '切换回复'); });
-      listen(tavern_events.MESSAGE_DELETED, () => { invalidateScanCaches(); scheduleSync(250, '删除消息'); });
+      listen(tavern_events.MESSAGE_EDITED, () => {
+        if (isCurrentCardDisabled()) return;
+        invalidateScanCaches();
+        scheduleSync(250, '编辑消息');
+      });
+      listen(tavern_events.MESSAGE_SWIPED, () => {
+        if (isCurrentCardDisabled()) return;
+        invalidateScanCaches();
+        scheduleSync(250, '切换回复');
+      });
+      listen(tavern_events.MESSAGE_DELETED, () => {
+        if (isCurrentCardDisabled()) return;
+        invalidateScanCaches();
+        scheduleSync(250, '删除消息');
+      });
       listen(tavern_events.CHAT_CHANGED, () => {
         chatSessionEpoch++;
         invalidateScanCaches();
@@ -10583,6 +11142,15 @@ import {
         blockedSelIds.clear();
         blockedSelWorks.clear();
         workDirSelTags.clear();
+        if (isCurrentCardDisabled()) {
+          lastMatched = [];
+          lastMatchedOutfits = [];
+          lastBlockedFloorHits = [];
+          updatePanelUI();
+          scheduleSync(150, '切换至已禁用角色卡', true);
+          return;
+        }
+        updatePanelUI();
         scheduleSync(400, '切换聊天');
       });
     }
@@ -10642,6 +11210,9 @@ import {
         buildIndex({ version: 'diy-only', count: 0, volumes: [], records: [], workMeta: {}, outfits: [] });
         updatePanelUI();
         scheduleSync(800, '启动自动扫描');
+      } else if (isCurrentCardDisabled()) {
+        updatePanelUI();
+        scheduleSync(400, '启动检查已禁用角色卡', true);
       }
     } catch (err) {
       lastDiag.worldbookStatus = `IndexedDB 提示：${err && err.message ? err.message : String(err)}`;
@@ -10689,6 +11260,12 @@ import {
     versionMarker: SCRIPT_VERSION_MARKER,
     checkForScriptUpdates: (opts) => scriptUpdater.checkForUpdates(opts),
     applyOneClickScriptUpdate: () => scriptUpdater.applyOneClickUpdate(),
+    getActiveCardScope: () => getActiveCardScope(),
+    isCurrentCardDisabled: () => isCurrentCardDisabled(),
+    setCurrentCardDisabled: (disabled, opts) => setCurrentCardDisabled(disabled, opts),
+    getDisabledCards: () => getDisabledCardEntries(),
+    setCardDisabledByKey: (cardKey, label, disabled, opts) => setCardDisabledByKey(cardKey, label, disabled, opts),
+    clearAllDisabledCards: (opts) => clearAllDisabledCards(opts),
     getStats: () => ({
       version: SCRIPT_VERSION,
       packVersion: (packMeta && packMeta.version) || '',
