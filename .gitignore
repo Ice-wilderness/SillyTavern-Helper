@@ -11,8 +11,11 @@ pnpm-debug.log*
 
 auto-imports.d.ts
 components.d.ts
+<<<<<<< HEAD
 src/数据库
 progress.md
 task_plan.md
 findings.md
 .claude/settings.local.json
+=======
+>>>>>>> 92a4eeb8c92456f26ed4e78221ed528d5501dd61
