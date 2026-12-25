@@ -278,6 +278,7 @@ export function reloadOnChatChange(): EventOnReturn {
   });
 }
 ```
+<<<<<<< HEAD
 
 ## 脚本在线更新与提交前检查
 
@@ -291,3 +292,5 @@ export function reloadOnChatChange(): EventOnReturn {
 2. **更新发布说明**：同步更新 `version.ts` 中的 `*_RELEASE_NOTES`（简洁准确地写明本版本改动，打包时会自动写入 `releases/<脚本名>/update.json`），必要时同步 `export-package.mjs` 中的脚本说明文本。
 3. **重新构建与导出更新包**：依次运行 `pnpm build` 和对应脚本的打包脚本（`node src/脚本/<脚本名>/export-package.mjs`），同步更新 `dist/<脚本名>/`、`releases/<脚本名>/update.json`（含最新 `latest`、`notes`、`package.size` 与 `package.sha256`）以及一键导入版 / 开发监听版 JSON。
 4. **测试校验与产物清理**：运行该脚本的自动化测试（如 `node --test src/脚本/<脚本名>/*.test.mjs`），确认版本标记、包体体积与 SHA-256 完全一致；清理或还原因全量 `pnpm build` 产生的无关示例或未改动脚本产物后，再执行提交。
+=======
+>>>>>>> e0cca34b2292912ef0238c8c149d8408d776467e
