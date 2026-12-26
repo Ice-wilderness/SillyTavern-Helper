@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { createTsModuleLoader } from '../../../scripts/lib/ts-loader.mjs';
 
@@ -694,6 +695,238 @@ test('按角色卡禁用功能：清空残留中转书、取消智绘姬勾选�
     activeCharacterId = null;
     assert.equal(api.setCurrentCardDisabled(true, { silent: true }), false);
     assert.deepEqual(JSON.parse(JSON.stringify(api.getDisabledCards())), []);
+  } finally {
+    if (typeof pagehideCb === 'function') pagehideCb();
+    for (const id of timers) clearTimeout(id);
+    for (const id of intervals) clearInterval(id);
+  }
+});
+
+test('仓库托管资料库完整有效，旧本地源自动迁移为 Git 仓库源且防误覆盖仅拦截第三方地址', async () => {
+  const releaseDir = String(version.FANWORK_UPDATE_CONFIG.manifestPath || '').replace(/\/[^/]+$/, '');
+  const dataDir = path.resolve(rootDir, releaseDir, 'data');
+  const dataManifestPath = path.resolve(dataDir, 'manifest.json');
+  const dataPackPath = path.resolve(dataDir, 'fanwork_custom_pack.json.gz');
+
+  assert.equal(fs.existsSync(dataManifestPath), true, 'releases/同人图鉴/data/manifest.json 必须存在');
+  assert.equal(fs.existsSync(dataPackPath), true, 'releases/同人图鉴/data/fanwork_custom_pack.json.gz 必须存在');
+
+  const dataManifest = JSON.parse(fs.readFileSync(dataManifestPath, 'utf8'));
+  const packBytes = fs.readFileSync(dataPackPath);
+  assert.equal(dataManifest.packFile, 'fanwork_custom_pack.json.gz');
+  assert.equal(packBytes.length, dataManifest.packSizeBytes, '数据包体积必须与 manifest.packSizeBytes 一致');
+
+  const packJson = JSON.parse(zlib.gunzipSync(packBytes).toString('utf8'));
+  assert.equal(packJson.version, dataManifest.version, '数据包版本必须与 manifest.version 一致');
+  assert.equal(packJson.records.length, dataManifest.count, '角色记录数必须与 manifest.count 一致');
+  assert.equal(packJson.outfits.length, dataManifest.outfitsCount, '服装记录数必须与 manifest.outfitsCount 一致');
+
+  const pkgPath = path.resolve(rootDir, version.FANWORK_UPDATE_CONFIG.packagePath);
+  const pkgObj = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  const expectedRepoManifestUrl = 'https://raw.githubusercontent.com/Ice-wilderness/SillyTavern-Helper/main/releases/%E5%90%8C%E4%BA%BA%E5%9B%BE%E9%89%B4/data/manifest.json';
+
+  const noop = () => {};
+  const elementsById = new Map();
+  const getOrCreateById = id => {
+    if (!elementsById.has(id)) {
+      const el = createFakeEl('div');
+      el.id = id;
+      elementsById.set(id, el);
+    }
+    return elementsById.get(id);
+  };
+  const createFakeEl = (tag = 'div') => {
+    const attrs = new Map();
+    const classes = new Set();
+    const listeners = new Map();
+    return {
+      tagName: tag.toUpperCase(),
+      _id: '',
+      get id() { return this._id; },
+      set id(val) {
+        this._id = String(val || '');
+        if (this._id) elementsById.set(this._id, this);
+      },
+      get className() { return Array.from(classes).join(' '); },
+      set className(val) {
+        classes.clear();
+        for (const c of String(val || '').split(/\s+/).filter(Boolean)) classes.add(c);
+      },
+      style: { setProperty: noop, removeProperty: noop },
+      dataset: {},
+      innerHTML: '',
+      textContent: '',
+      value: '',
+      checked: false,
+      disabled: false,
+      parentNode: null,
+      children: [],
+      appendChild(child) {
+        if (child && typeof child === 'object') {
+          child.parentNode = this;
+          this.children.push(child);
+        }
+        return child;
+      },
+      removeChild(child) {
+        if (child && child._id) elementsById.delete(child._id);
+        return child;
+      },
+      remove() {
+        if (this._id) elementsById.delete(this._id);
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : ''; },
+      removeAttribute(k) { attrs.delete(k); },
+      hasAttribute(k) { return attrs.has(k); },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      removeEventListener: noop,
+      closest: () => null,
+      focus: noop,
+      blur: noop,
+      async click() {
+        for (const fn of (listeners.get('click') || [])) await fn({ target: this, preventDefault: noop, stopPropagation: noop });
+      },
+      scrollIntoView: noop,
+      querySelector(sel) {
+        if (typeof sel === 'string' && sel.startsWith('#') && /^[#A-Za-z0-9_-]+$/.test(sel)) {
+          return getOrCreateById(sel.slice(1));
+        }
+        return createFakeEl('div');
+      },
+      querySelectorAll: () => [],
+      classList: {
+        add(...xs) { for (const x of xs) if (x) classes.add(x); },
+        remove(...xs) { for (const x of xs) classes.delete(x); },
+        toggle(x, force) {
+          if (force === undefined) {
+            if (classes.has(x)) { classes.delete(x); return false; }
+            classes.add(x); return true;
+          }
+          if (force) classes.add(x);
+          else classes.delete(x);
+          return Boolean(force);
+        },
+        contains: x => classes.has(x),
+      },
+    };
+  };
+
+  const fakeDoc = {
+    head: createFakeEl('head'),
+    body: createFakeEl('body'),
+    documentElement: createFakeEl('html'),
+    getElementById: id => elementsById.get(id) ?? null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: tag => createFakeEl(tag),
+    createDocumentFragment: () => createFakeEl('fragment'),
+    addEventListener: noop,
+    removeEventListener: noop,
+  };
+
+  const storageMap = new Map([
+    ['st_fanwork_greenlight_cfg_v1', JSON.stringify({ manifestUrl: '/fanwork-atlas-local/manifest.json' })],
+  ]);
+  const confirmCalls = [];
+  const fetchUrls = [];
+  let readyCb = null;
+  let pagehideCb = null;
+  const jq = arg => {
+    if (typeof arg === 'function') { readyCb = arg; return; }
+    return { on(ev, fn) { if (ev === 'pagehide') pagehideCb = fn; }, off: noop };
+  };
+  const timers = new Set();
+  const intervals = new Set();
+  const sandbox = {
+    console: { log: noop, info: noop, warn: noop, error: noop },
+    setTimeout: (fn, ms) => {
+      const id = setTimeout(() => { timers.delete(id); fn(); }, ms);
+      timers.add(id);
+      return id;
+    },
+    clearTimeout: id => { timers.delete(id); clearTimeout(id); },
+    setInterval: (fn, ms) => {
+      const id = setInterval(fn, ms);
+      intervals.add(id);
+      return id;
+    },
+    clearInterval: id => { intervals.delete(id); clearInterval(id); },
+    Promise, Map, Set, URL, TextEncoder, TextDecoder, Uint8Array, Uint32Array, DataView, ArrayBuffer,
+    Object, Array, RegExp, Date, Math, JSON, Error, TypeError, Number, String, Boolean,
+    AbortController,
+    performance: { now: () => 0 },
+    document: fakeDoc,
+    localStorage: {
+      getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => { storageMap.set(k, String(v)); },
+      removeItem: k => { storageMap.delete(k); },
+    },
+    confirm: msg => {
+      confirmCalls.push(String(msg));
+      return false;
+    },
+    fetch: async url => {
+      fetchUrls.push(String(url));
+      return new Response('not found', { status: 404 });
+    },
+    $: jq,
+    SillyTavern: { getContext: () => ({ characterId: null, characters: [], chat: [], extensionSettings: {} }) },
+    getWorldbookNames: () => [],
+    createOrReplaceWorldbook: async () => {},
+    eventOn: () => ({ stop: noop }),
+    tavern_events: {
+      MESSAGE_RECEIVED: 'MESSAGE_RECEIVED',
+      MESSAGE_SENT: 'MESSAGE_SENT',
+      MESSAGE_EDITED: 'MESSAGE_EDITED',
+      MESSAGE_SWIPED: 'MESSAGE_SWIPED',
+      MESSAGE_DELETED: 'MESSAGE_DELETED',
+      CHAT_CHANGED: 'CHAT_CHANGED',
+    },
+    getButtonEvent: name => `button:${name}`,
+    toastr: { info: noop, success: noop, warning: noop, error: noop },
+    addEventListener: noop,
+    removeEventListener: noop,
+  };
+  sandbox.window = sandbox;
+  sandbox.parent = sandbox;
+  sandbox.top = sandbox;
+  sandbox.globalThis = sandbox;
+
+  try {
+    vm.runInNewContext(pkgObj.content, sandbox, { filename: 'fanwork-atlas.bundle.js' });
+    readyCb();
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    const urlEl = getOrCreateById('fg_cloud_url');
+    const dlBtn = getOrCreateById('fg_cloud_dl');
+    assert.equal(urlEl.value, expectedRepoManifestUrl, '旧本地源应自动迁移为本仓库 Git 源');
+
+    // 1) 重载本仓库默认源：不弹第三方防误覆盖提示，并依次尝试 Raw 与 jsDelivr 多线路
+    fetchUrls.length = 0;
+    await dlBtn.click();
+    assert.equal(confirmCalls.length, 0, '本仓库源不应触发第三方外链防误覆盖弹窗');
+    assert.equal(fetchUrls.length, 4, '本仓库源 manifest 请求应包含 4 条候选线路');
+    assert.match(fetchUrls[0], /^https:\/\/raw\.githubusercontent\.com\/Ice-wilderness\/SillyTavern-Helper\/main\/releases\/%E5%90%8C%E4%BA%BA%E5%9B%BE%E9%89%B4\/data\/manifest\.json\?_t=\d+$/);
+    assert.equal(fetchUrls[1], 'https://cdn.jsdelivr.net/gh/Ice-wilderness/SillyTavern-Helper@main/releases/%E5%90%8C%E4%BA%BA%E5%9B%BE%E9%89%B4/data/manifest.json');
+    assert.equal(fetchUrls[2], 'https://fastly.jsdelivr.net/gh/Ice-wilderness/SillyTavern-Helper@main/releases/%E5%90%8C%E4%BA%BA%E5%9B%BE%E9%89%B4/data/manifest.json');
+    assert.equal(fetchUrls[3], 'https://testingcf.jsdelivr.net/gh/Ice-wilderness/SillyTavern-Helper@main/releases/%E5%90%8C%E4%BA%BA%E5%9B%BE%E9%89%B4/data/manifest.json');
+
+    // 2) 填入第三方地址：必须弹出防误覆盖确认框并阻断下载
+    fetchUrls.length = 0;
+    urlEl.value = 'https://raw.githubusercontent.com/example-user/example-atlas/main/manifest.json';
+    await dlBtn.click();
+    assert.equal(confirmCalls.length, 1, '第三方外部地址必须触发防误覆盖确认框');
+    assert.equal(fetchUrls.length, 0, '用户取消确认后不得发起第三方下载');
+
+    // 3) 仓库名前缀相似的外部地址也必须拦截
+    urlEl.value = 'https://raw.githubusercontent.com/Ice-wilderness/SillyTavern-Helper-evil/main/manifest.json';
+    await dlBtn.click();
+    assert.equal(confirmCalls.length, 2, '前缀相似的外部仓库地址同样必须拦截');
+    assert.equal(fetchUrls.length, 0);
   } finally {
     if (typeof pagehideCb === 'function') pagehideCb();
     for (const id of timers) clearTimeout(id);

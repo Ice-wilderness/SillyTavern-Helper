@@ -34,9 +34,11 @@ import {
   const CFG_VERSION = 2;
   const CFG_KEY = 'st_fanwork_greenlight_cfg_v1';
   const BUTTON_NAME = '图鉴绿灯';
-  // ★ 定制版默认指向酒馆本地静态目录精修包（零网络延迟、防云端脏库误覆盖）
-  const LEGACY_CLOUD_MANIFEST_URL = 'https://raw.githubusercontent.com/oju706/fanwork-atlas/main/manifest.json';
-  const DEFAULT_MANIFEST_URL = '/fanwork-atlas-local/manifest.json';
+  // ★ 默认指向本仓库托管的精修双通道词库（GitHub Raw / jsDelivr 多线路自动切换，防第三方脏库误覆盖）
+  const LEGACY_LOCAL_MANIFEST_URL = '/fanwork-atlas-local/manifest.json';
+  const ATLAS_RELEASE_DIR = String(FANWORK_UPDATE_CONFIG.manifestPath || '').replace(/\/[^/]+$/, '');
+  const ATLAS_DATA_MANIFEST_PATH = `${ATLAS_RELEASE_DIR}/data/manifest.json`;
+  const DEFAULT_MANIFEST_URL = `https://raw.githubusercontent.com/${FANWORK_UPDATE_CONFIG.owner}/${FANWORK_UPDATE_CONFIG.repo}/${FANWORK_UPDATE_CONFIG.branch}/${ATLAS_DATA_MANIFEST_PATH.split('/').map(encodeURIComponent).join('/')}`;
 
   const topWin = (() => {
     try {
@@ -746,9 +748,13 @@ import {
           return out;
         })(parsed.disabledCards),
         hideFloatOnDisabledCard: parsed.hideFloatOnDisabledCard !== false,
-        manifestUrl: (typeof parsed.manifestUrl === 'string' && parsed.manifestUrl.trim() && parsed.manifestUrl.trim() !== LEGACY_CLOUD_MANIFEST_URL)
-          ? parsed.manifestUrl.trim()
-          : DEFAULT_MANIFEST_URL,
+        manifestUrl: (() => {
+          const savedUrl = typeof parsed.manifestUrl === 'string' ? parsed.manifestUrl.trim() : '';
+          if (!savedUrl || savedUrl === LEGACY_LOCAL_MANIFEST_URL) {
+            return DEFAULT_MANIFEST_URL;
+          }
+          return savedUrl;
+        })(),
         legacyPinnedIndices: (!Array.isArray(parsed.pinnedIds) && Array.isArray(parsed.pinnedIndices))
           ? parsed.pinnedIndices.filter((x) => Number.isInteger(x) && x >= 0)
           : [],
@@ -4766,8 +4772,9 @@ import {
       const [, owner, repo, branch, filePath] = mRaw;
       const cdn1 = `https://cdn.jsdelivr.net/gh/${owner}/${repo}@${branch}/${filePath}`;
       const cdn2 = `https://fastly.jsdelivr.net/gh/${owner}/${repo}@${branch}/${filePath}`;
-      if (preferFresh) list.push(clean, cdn1, cdn2);
-      else list.push(cdn1, cdn2, clean);
+      const cdn3 = `https://testingcf.jsdelivr.net/gh/${owner}/${repo}@${branch}/${filePath}`;
+      if (preferFresh) list.push(clean, cdn1, cdn2, cdn3);
+      else list.push(cdn1, cdn2, cdn3, clean);
       return Array.from(new Set(list));
     }
     const mBlob = clean.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/([^/]+)\/(.+)$/i);
@@ -4776,12 +4783,28 @@ import {
       const raw = `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${filePath}`;
       const cdn1 = `https://cdn.jsdelivr.net/gh/${owner}/${repo}@${branch}/${filePath}`;
       const cdn2 = `https://fastly.jsdelivr.net/gh/${owner}/${repo}@${branch}/${filePath}`;
-      if (preferFresh) list.push(raw, cdn1, cdn2);
-      else list.push(cdn1, cdn2, raw);
+      const cdn3 = `https://testingcf.jsdelivr.net/gh/${owner}/${repo}@${branch}/${filePath}`;
+      if (preferFresh) list.push(raw, cdn1, cdn2, cdn3);
+      else list.push(cdn1, cdn2, cdn3, raw);
       return Array.from(new Set(list));
     }
     list.push(clean);
     return list;
+  }
+
+  function isTrustedManifestUrl(url) {
+    const clean = String(url || '').trim();
+    if (!clean || clean.startsWith('/')) return true;
+    if (clean === DEFAULT_MANIFEST_URL) return true;
+    const owner = String(FANWORK_UPDATE_CONFIG.owner || '').toLowerCase();
+    const repo = String(FANWORK_UPDATE_CONFIG.repo || '').toLowerCase();
+    if (!owner || !repo) return false;
+    const escapedOwner = owner.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const escapedRepo = repo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const reRepo = new RegExp(
+      `^https?://(?:raw\\.githubusercontent\\.com/${escapedOwner}/${escapedRepo}/|github\\.com/${escapedOwner}/${escapedRepo}/blob/|(?:cdn|fastly|testingcf)\\.jsdelivr\\.net/gh/${escapedOwner}/${escapedRepo}@)`,
+    );
+    return reRepo.test(clean.toLowerCase());
   }
 
   function resolveRelativeUrl(baseUrl, relOrAbs) {
@@ -7745,14 +7768,14 @@ import {
 
           <div class="fg-card">
             <div class="fg-row">
-              <strong>🏠 本地精修直连源 / 在线资料库更新</strong>
+              <strong>☁️ Git 仓库资料库源 / 在线更新</strong>
             </div>
             <div class="fg-toolbar" style="margin-bottom:6px;">
-              <input id="fg_cloud_url" class="fg-input" type="text" placeholder="默认使用 /fanwork-atlas-local/manifest.json 本地精修包" />
+              <input id="fg_cloud_url" class="fg-input" type="text" placeholder="默认使用本仓库 releases/同人图鉴/data/manifest.json" />
               <button id="fg_cloud_dl" class="fg-btn sm green" type="button">重载/更新</button>
-              <button id="fg_local_reset" class="fg-btn sm sec" type="button" title="重置为酒馆本地精修零死标词库地址">恢复本地源</button>
+              <button id="fg_local_reset" class="fg-btn sm sec" type="button" title="重置为本仓库托管的精修零死标双通道词库地址">恢复仓库源</button>
             </div>
-            <div id="fg_cloud_msg" class="fg-muted">已绑定酒馆本地精修双通道词库（零死标 + 四维智能排序 + 按角色卡排除），已开启外部脏库防误覆盖保护。</div>
+            <div id="fg_cloud_msg" class="fg-muted">已绑定 Git 仓库精修双通道词库（零死标 + 四维智能排序 + 按角色卡排除，GitHub Raw / jsDelivr 多线路自动切换），已开启第三方外部脏库防误覆盖保护。</div>
           </div>
 
           <div class="fg-card">
@@ -8161,7 +8184,7 @@ import {
       try {
         await downloadCloudPack(DEFAULT_MANIFEST_URL, (t) => { if (msgEl) msgEl.textContent = t; });
       } catch (err) {
-        if (msgEl) msgEl.textContent = `本地精修源加载失败：${err && err.message ? err.message : String(err)}`;
+        if (msgEl) msgEl.textContent = `仓库精修源加载失败：${err && err.message ? err.message : String(err)}`;
       } finally {
         updatePanelUI();
       }
@@ -8171,8 +8194,8 @@ import {
       const msgEl = modal.querySelector('#fg_cloud_msg');
       const btn = modal.querySelector('#fg_cloud_dl');
       const url = (urlEl && urlEl.value ? urlEl.value : '').trim();
-      if (/^https?:\/\//i.test(url)) {
-        const ok = topWin.confirm('⚠️ 防误覆盖提示：你填写的是外部在线地址，下载后会覆盖你本地精修的零死标双通道词库（含译名修正与补充角色）！\n\n确定要继续覆盖吗？（如需重载本地精修库，请点取消并点击「恢复本地源」）');
+      if (/^https?:\/\//i.test(url) && !isTrustedManifestUrl(url)) {
+        const ok = topWin.confirm('⚠️ 防误覆盖提示：你填写的是第三方外部地址，下载后会覆盖当前精修的零死标双通道词库（含译名修正与补充角色）！\n\n确定要继续覆盖吗？（如需重载本仓库精修库，请点取消并点击「恢复仓库源」）');
         if (!ok) return;
       }
       cfg.manifestUrl = url;
@@ -11198,7 +11221,7 @@ import {
         }
         downloadCloudPack(DEFAULT_MANIFEST_URL, (st) => { lastDiag.worldbookStatus = st; updatePanelUI(); }).catch((e) => {
           if (!saved || !Array.isArray(saved.records) || saved.records.length === 0) {
-            lastDiag.worldbookStatus = `本地精修库自动加载提示：${e && e.message ? e.message : String(e)}`;
+            lastDiag.worldbookStatus = `仓库精修库自动加载提示：${e && e.message ? e.message : String(e)}`;
             updatePanelUI();
           }
         });

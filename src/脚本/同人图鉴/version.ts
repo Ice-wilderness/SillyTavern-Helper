@@ -1,6 +1,6 @@
 import { defineScriptUpdateConfig } from '@util/script-updater';
 
-export const FANWORK_VERSION = '3.4.0';
+export const FANWORK_VERSION = '3.5.0';
 export const FANWORK_SCRIPT_BASE_NAME = '同人图鉴 · 绿灯动态联动';
 export const FANWORK_SCRIPT_NAME = `${FANWORK_SCRIPT_BASE_NAME} v${FANWORK_VERSION}`;
 export const FANWORK_SCRIPT_ID = '6a27a0d6-1a46-4517-96b2-6b2cd734e97a';
@@ -17,14 +17,14 @@ export const FANWORK_LEGACY_SCRIPT_IDS: readonly string[] = [
 /**
  * 嵌入到编译产物中的版本标识字符串（必须为字面量，确保 Terser 压缩后保持原样用于更新包完整性校验）
  */
-export const FANWORK_VERSION_MARKER = '__FANWORK_ATLAS_VERSION__:3.4.0__';
+export const FANWORK_VERSION_MARKER = '__FANWORK_ATLAS_VERSION__:3.5.0__';
 
 /**
  * 当前版本的发布说明（export-package.mjs 打包时会自动同步到 releases/同人图鉴/update.json）
  */
 export const FANWORK_RELEASE_NOTES: readonly string[] = [
-  '新增「在此角色卡禁用」功能：在非同人角色卡或群聊中可一键彻底停用扫描、自动清空中转世界书、取消智绘姬联动勾选并自动隐藏悬浮球，切回同人卡后自动恢复',
-  '在状态页顶部与设置页新增按角色卡禁用管理入口，支持跨角色卡查看与随时解除禁用，并可选禁用时是否自动隐藏悬浮球',
+  '精修双通道资料库正式随仓库托管（releases/同人图鉴/data/），默认资料库源由酒馆本地目录切换为本 Git 仓库源，支持 GitHub Raw 与 jsDelivr（含 Fastly / TestingCF）多线路自动切换',
+  '旧版配置中的 /fanwork-atlas-local/manifest.json 本地源自动迁移为本仓库源；防误覆盖确认提示改为仅拦截第三方外部地址，点击「恢复仓库源」或重载本仓库源不再误弹窗',
 ];
 
 export const FANWORK_UPDATE_CONFIG = defineScriptUpdateConfig({
