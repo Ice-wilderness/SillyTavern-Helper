@@ -1,0 +1,19 @@
+{
+  "latest": "2.0.0",
+  "minSafe": "",
+  "url": "https://github.com/Ice-wilderness/SillyTavern-Helper/tree/main/releases/%E6%9B%B4%E5%A5%BD%E7%9A%84%E5%B0%8F%E9%93%85%E7%AC%94",
+  "notes": [
+    "新增 DOM 选区上下文快照与全候选打分消歧，框选单字或高频短词可精准定位至对应位置",
+    "新增基于 RegExp hasIndices (d 标志) 的前向正则 Source Map，支持多层美化边框、标签包裹与文字替换型正则的精准反查定位",
+    "新增思维链（.mes_reasoning）框选直达对应编辑框、同源 iframe 选区识别及局部语境兜底对齐",
+    "悬浮球改用酒馆原生 CSS 变量与 PointerEvents，零样式监听开销并兼容触屏拖动",
+    "接入在线自动检查更新与免口令一键原地无损升级（GitHub / jsDelivr 多源回退 + SHA-256 校验）"
+  ],
+  "notice": "",
+  "announcementPath": "",
+  "package": {
+    "path": "releases/更好的小铅笔/更好的小铅笔-酒馆脚本（一键导入版）.json",
+    "size": 75492,
+    "sha256": "f72d946b8d47425739eaac4655635586d4536f343a033aaffaa64e4e6a002ef9"
+  }
+}

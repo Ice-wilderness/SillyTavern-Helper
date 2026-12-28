@@ -1,0 +1,17 @@
+{
+  "type": "script",
+  "enabled": true,
+  "name": "更好的小铅笔（本地开发实时监听）",
+  "id": "4a7c9f23-1d6e-48b2-95c1-8e2a6b30f914",
+  "content": "import 'http://localhost:5500/dist/更好的小铅笔/index.js';",
+  "info": "【更好的小铅笔 v2.0.0】\n- 框选聊天消息中的任意词句后，点击悬浮铅笔按钮或按 F8 即可自动进入编辑并精准定位、高亮及滚动到对应原文。\n- 支持单字/高频短词的上下文语境消歧，不再误选更早出现的相同词。\n- 内置基于 RegExp hasIndices (d 标志) 的前向正则 Source Map，支持酒馆美化边框、HTML 标签包裹、多条嵌套正则及文字替换型正则的精准定位，同时支持思维链与同源 iframe 选区。\n- 再次点击悬浮球、按 F8 或点击消息外空白处即可自动保存并还原滚动位置。\n- 支持自动检查版本与免口令一键原地无损更新（GitHub / jsDelivr 多源切换 + SHA-256 完整性校验）。",
+  "button": {
+    "enabled": false,
+    "buttons": []
+  },
+  "data": {},
+  "export_with": {
+    "data": false,
+    "button": false
+  }
+}
