@@ -3,6 +3,7 @@
     "type": "chatSheets",
     "version": 2,
     "updateConfigUiSentinel": -1,
+    "sqliteTextHydrationMode": "preserve_text",
     "globalInjectionConfig": {
       "readableEntryPlacement": {
         "position": "before_character_definition",

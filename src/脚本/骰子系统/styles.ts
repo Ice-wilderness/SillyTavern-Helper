@@ -1097,42 +1097,7 @@ export const MAIN_STYLES = `
         color: var(--acu-accent);
     }
 
-    /* 滚动条默认隐藏仅限骰子前端自身，避免影响数据库本体 */
-    .acu-wrapper.acu-dice-ui-root,
-    .acu-wrapper.acu-dice-ui-root *,
-    .acu-edit-overlay,
-    .acu-edit-overlay *,
-    .acu-dice-panel,
-    .acu-dice-panel *,
-    .acu-contest-panel,
-    .acu-contest-panel *,
-    .acu-preview-overlay,
-    .acu-preview-overlay *,
-    .acu-gacha-overlay,
-    .acu-gacha-overlay *,
-    .acu-inventory-overlay,
-    .acu-inventory-overlay *,
-    .acu-inventory-detail-overlay,
-    .acu-inventory-detail-overlay *,
-    .acu-import-confirm-overlay,
-    .acu-import-confirm-overlay *,
-    .acu-embedded-options-container,
-    .acu-embedded-options-container * {
-        scrollbar-width: none;
-        -ms-overflow-style: none;
-    }
-    .acu-wrapper.acu-dice-ui-root *::-webkit-scrollbar,
-    .acu-edit-overlay *::-webkit-scrollbar,
-    .acu-dice-panel *::-webkit-scrollbar,
-    .acu-contest-panel *::-webkit-scrollbar,
-    .acu-preview-overlay *::-webkit-scrollbar,
-    .acu-gacha-overlay *::-webkit-scrollbar,
-    .acu-inventory-overlay *::-webkit-scrollbar,
-    .acu-inventory-detail-overlay *::-webkit-scrollbar,
-    .acu-import-confirm-overlay *::-webkit-scrollbar,
-    .acu-embedded-options-container *::-webkit-scrollbar {
-        display: none !important;
-    }
+    /* 滚动条默认隐藏规则统一收敛在文件末尾（保持与 .acu-show-horizontal-scrollbar 的级联顺序），避免重复通配符匹配 */
 
     /* ========== 主题变量定义 ========== */
     /* 主题维护提示：这里是骰子系统主题色源头。修改或新增 .acu-theme-* 时，
@@ -1360,22 +1325,21 @@ export const MAIN_STYLES = `
         box-shadow: 0 0 30px rgba(56, 189, 248, 0.1), 0 0 60px rgba(168, 85, 247, 0.05), inset 0 0 20px rgba(56, 189, 248, 0.05) !important;
         overflow: visible !important;
     }
-    /* 极光顶部渐变光条 */
+    /* 极光顶部渐变光条（有限次合成层入场脉冲，避免常驻 60fps background-position 重绘） */
     .acu-theme-aurora .acu-nav-container::before {
         content: '';
         position: absolute;
         top: -1px; left: -1px; right: -1px; bottom: -1px;
         background: linear-gradient(90deg, #38bdf8, #a855f7, #22d3ee, #38bdf8);
-        background-size: 300% 100%;
+        background-size: 100% 100%;
         z-index: -1;
         border-radius: 14px;
-        animation: aurora-glow 6s ease-in-out infinite;
+        animation: aurora-glow 2.4s ease-in-out 2;
         opacity: 0.6;
     }
     @keyframes aurora-glow {
-        0% { background-position: 0% 50%; opacity: 0.4; }
-        50% { background-position: 100% 50%; opacity: 0.7; }
-        100% { background-position: 0% 50%; opacity: 0.4; }
+        0%, 100% { opacity: 0.6; }
+        50% { opacity: 0.82; }
     }
     /* 极光幻境：按钮样式 */
     .acu-theme-aurora .acu-nav-btn {
@@ -1383,7 +1347,12 @@ export const MAIN_STYLES = `
         background: linear-gradient(135deg, rgba(56, 189, 248, 0.1), rgba(168, 85, 247, 0.1)) !important;
         border-radius: 8px;
         color: #e2e8f0;
-        transition: all 0.3s ease;
+        transition:
+            background-color 0.25s ease,
+            border-color 0.25s ease,
+            color 0.25s ease,
+            box-shadow 0.25s ease,
+            transform 0.25s ease;
     }
     .acu-theme-aurora .acu-nav-btn:hover {
         background: linear-gradient(135deg, rgba(56, 189, 248, 0.2), rgba(168, 85, 247, 0.2)) !important;
@@ -1505,30 +1474,28 @@ export const MAIN_STYLES = `
     .acu-theme-terminal { --acu-opt-bright-bg: rgba(0, 255, 0, 0.06); }
     .acu-theme-chouten { --acu-opt-bright-bg: transparent; }
 
-    /* 超天酱：导航栏 - 偶像舞台光效 */
+    /* 超天酱：导航栏 - 偶像舞台光效（背景已为 95%~98% 不透明，移除常驻全宽 backdrop-filter 降低滚动重算） */
     .acu-theme-chouten .acu-nav-container {
-        background: linear-gradient(180deg, rgba(45, 27, 78, 0.95) 0%, rgba(26, 10, 46, 0.98) 100%) !important;
+        background: linear-gradient(180deg, rgba(45, 27, 78, 0.96) 0%, rgba(26, 10, 46, 0.98) 100%) !important;
         border: 1px solid rgba(255, 107, 157, 0.5) !important;
         box-shadow: 0 0 20px rgba(179, 136, 255, 0.2), inset 0 0 30px rgba(255, 107, 157, 0.1) !important;
-        backdrop-filter: blur(10px);
         overflow: visible !important;
     }
-    /* 顶部彩虹光条 */
+    /* 顶部彩虹光条（有限次合成层入场脉冲，避免常驻 60fps background-position 重绘） */
     .acu-theme-chouten .acu-nav-container::before {
         content: '';
         position: absolute;
         top: -2px; left: -2px; right: -2px; bottom: -2px;
         background: linear-gradient(90deg, #FF6B9D, #B388FF, #7FFFD4, #FF6B9D);
-        background-size: 300% 100%;
+        background-size: 100% 100%;
         z-index: -1;
         border-radius: 12px;
-        animation: chouten-rainbow-border 4s linear infinite;
+        animation: chouten-rainbow-border 2.4s ease-in-out 2;
         opacity: 0.8;
     }
     @keyframes chouten-rainbow-border {
-        0% { background-position: 0% 50%; }
-        50% { background-position: 100% 50%; }
-        100% { background-position: 0% 50%; }
+        0%, 100% { opacity: 0.8; }
+        50% { opacity: 0.55; }
     }
 
     /* 超天酱：按钮 - 糖果霓虹 */
@@ -1561,7 +1528,7 @@ export const MAIN_STYLES = `
         font-weight: bold;
         text-shadow: 0 1px 2px rgba(0,0,0,0.3);
     }
-    /* 按钮激活时的闪烁粒子效果 (模拟) */
+    /* 按钮激活时的闪烁粒子效果 (切页有限次闪烁后静止) */
     .acu-theme-chouten .acu-nav-btn.active::after {
         content: '✦';
         position: absolute;
@@ -1569,17 +1536,20 @@ export const MAIN_STYLES = `
         right: 4px;
         font-size: 10px;
         color: #7FFFD4;
-        animation: chouten-sparkle 1.5s infinite;
+        animation: chouten-sparkle 1.2s ease-in-out 2;
     }
 
-    /* 超天酱：数据卡片 - 赛博光晕 */
+    /* 超天酱：数据卡片 - 赛博光晕（列表多卡片移除 backdrop-filter 避免合成层爆炸，单张预览卡保留磨砂） */
     .acu-wrapper.acu-dice-ui-root.acu-theme-chouten .acu-data-card,
     .acu-preview-overlay.acu-theme-chouten .acu-data-card {
         border: 1px solid rgba(179, 136, 255, 0.3) !important;
-        background: linear-gradient(160deg, rgba(30, 15, 50, 0.85) 0%, rgba(20, 8, 40, 0.9) 100%) !important;
-        backdrop-filter: blur(5px);
+        background: linear-gradient(160deg, rgba(30, 15, 50, 0.92) 0%, rgba(20, 8, 40, 0.96) 100%) !important;
         box-shadow: 0 4px 15px rgba(0, 0, 0, 0.3), inset 0 0 20px rgba(179, 136, 255, 0.05);
         position: relative;
+    }
+    .acu-preview-overlay.acu-theme-chouten .acu-data-card {
+        background: linear-gradient(160deg, rgba(30, 15, 50, 0.85) 0%, rgba(20, 8, 40, 0.9) 100%) !important;
+        backdrop-filter: blur(5px);
     }
     .acu-wrapper.acu-dice-ui-root.acu-theme-chouten .acu-data-card::after,
     .acu-preview-overlay.acu-theme-chouten .acu-data-card::after {
@@ -1638,21 +1608,21 @@ export const MAIN_STYLES = `
         box-shadow: inset 2px 0 0 #FF6B9D;
     }
 
-    /* 超天酱：徽章闪烁动画 */
+    /* 超天酱：徽章脉冲动画（有限次纯 opacity 脉冲，避免大批量徽章常驻 box-shadow 重绘） */
     .acu-theme-chouten .acu-badge-green {
         background: rgba(127, 255, 212, 0.15) !important;
         color: #7FFFD4 !important;
         border: 1px solid rgba(127, 255, 212, 0.4);
-        box-shadow: 0 0 10px rgba(127, 255, 212, 0.2);
-        animation: chouten-badge-pulse 2s infinite;
+        box-shadow: 0 0 10px rgba(127, 255, 212, 0.25);
+        animation: chouten-badge-pulse 1.5s ease-in-out 2;
     }
     @keyframes chouten-badge-pulse {
-        0%, 100% { box-shadow: 0 0 5px rgba(127, 255, 212, 0.2); opacity: 0.9; }
-        50% { box-shadow: 0 0 15px rgba(127, 255, 212, 0.5); opacity: 1; }
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.78; }
     }
     @keyframes chouten-sparkle {
-        0%, 100% { opacity: 0.4; transform: scale(0.8); }
-        50% { opacity: 1; transform: scale(1.2); }
+        0%, 100% { opacity: 1; transform: scale(1); }
+        50% { opacity: 0.45; transform: scale(0.85); }
     }
     /* Night Owl主题：数据验证和表格管理框框使用更暗的边框 */
     .acu-theme-nightowl .acu-table-manager-item,
@@ -1845,9 +1815,9 @@ export const MAIN_STYLES = `
             .acu-wrapper.acu-dice-ui-root .acu-data-card.acu-card-locked::before,
             .acu-preview-overlay .acu-data-card.acu-card-locked::before { content: ""; position: absolute; top: 0; left: 0; right: 0; bottom: 0; background: linear-gradient(135deg, rgba(var(--acu-accent-rgb, 59, 130, 246), 0.05) 0%, transparent 50%); pointer-events: none; z-index: 0; border-radius: 8px; }
             .acu-row-lock-badge { color: var(--acu-accent); font-size: 14px; opacity: 0.9; margin-left: 4px; flex-shrink: 0; }
-            @keyframes pulse-highlight { 0% { opacity: 0.7; } 50% { opacity: 1; } 100% { opacity: 0.7; } }
-            .acu-highlight-manual { color: var(--acu-hl-manual) !important; background-color: var(--acu-hl-manual-bg) !important; border-radius: 4px; padding: 0 4px; font-weight: bold; animation: pulse-highlight 2s infinite; display: inline-block; }
-            .acu-highlight-diff { color: var(--acu-hl-diff) !important; background-color: var(--acu-hl-diff-bg) !important; border-radius: 4px; padding: 0 4px; font-weight: bold; animation: pulse-highlight 2s infinite; display: inline-block; }
+            @keyframes pulse-highlight { 0%, 100% { opacity: 1; } 50% { opacity: 0.72; } }
+            .acu-highlight-manual { color: var(--acu-hl-manual) !important; background-color: var(--acu-hl-manual-bg) !important; border-radius: 4px; padding: 0 4px; font-weight: bold; animation: pulse-highlight 1.2s ease-in-out 2; display: inline-block; }
+            .acu-highlight-diff { color: var(--acu-hl-diff) !important; background-color: var(--acu-hl-diff-bg) !important; border-radius: 4px; padding: 0 4px; font-weight: bold; animation: pulse-highlight 1.2s ease-in-out 2; display: inline-block; }
             .acu-editable-title.acu-highlight-manual, .acu-editable-title.acu-highlight-diff { width: auto; display: inline-block; }
             .acu-wrapper.acu-dice-ui-root .acu-card-header,
             .acu-preview-overlay .acu-card-header { flex: 0 0 auto; padding: 8px 10px; background: var(--acu-table-head); border-bottom: 1px solid var(--acu-border); font-weight: bold; color: var(--acu-text-main); font-size: 14px; display: flex; flex-direction: row !important; align-items: center !important; justify-content: flex-start !important; gap: 8px; min-height: 40px; height: auto !important; position: relative; }
@@ -12008,7 +11978,7 @@ export const MAIN_STYLES = `
     .acu-debug-console-dialog .acu-settings-title i {
         font-size: 18px !important;
         color: var(--acu-accent) !important;
-        animation: debugPulse 2s ease-in-out infinite !important;
+        animation: debugPulse 1.5s ease-in-out 2 !important;
     }
     
     @keyframes debugPulse {

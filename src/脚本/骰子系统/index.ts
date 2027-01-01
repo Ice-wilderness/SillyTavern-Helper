@@ -19,6 +19,7 @@ import {
   filterDiceHistoryByScope,
   getGrowthHistoryLines,
   mergeGrowthHistoryResult,
+  queryDiceHistoryByScope,
   restoreDiceHistoryRecord,
   type GrowthHistoryResult,
 } from './dice-history';
@@ -394,9 +395,17 @@ $(async () => {
           return { success: false, oldValue: 0, newValue: 0, error };
         }
 
+        // 检查列锁定（targetColIndex 包含行号列，数据库的 colIndex 不包含行号列，需要 -1）
+        const dbColIndex = targetColIndex - 1;
+        const isColLocked = dbColIndex >= 0 && (lockState.cols?.includes(dbColIndex) ?? false);
+        if (isColLocked) {
+          const error = `属性列 ${attrName} 已被锁定`;
+          console.warn(`[DICE]safeUpdateAttribute: ${error}`);
+          return { success: false, oldValue: 0, newValue: 0, error };
+        }
+
         // 检查单元格锁定
-        // 注意: targetColIndex 包含行号列，数据库的 colIndex 不包含行号列，需要 -1
-        const cellKey = `${targetRowIndex}:${targetColIndex - 1}`;
+        const cellKey = `${targetRowIndex}:${dbColIndex}`;
         const isCellLocked = lockState.cells?.includes(cellKey) ?? false;
         if (isCellLocked) {
           const error = `属性 ${characterName}.${attrName} 已被锁定`;
@@ -462,6 +471,7 @@ $(async () => {
         colIdentifier: attrName,
         value: newValue,
         skipNotify: true,
+        awaitFrontendReadback: false,
       });
       if (updateResult === false) {
         const error = `更新 ${sheet.name}.${attrName} 失败`;
@@ -1873,7 +1883,7 @@ $(async () => {
   const STORAGE_KEY_GACHA_SETTINGS_POOL_TAG = 'acu_gacha_settings_pool_tag_v1';
   const STORAGE_KEY_GACHA_ITEM_SETTINGS = 'acu_gacha_item_settings_v1';
   const GACHA_CATALOG_GLOBAL_SCOPE_KEY = 'global';
-  const GACHA_SHOP_UI_REFRESH_MS = 250;
+  const GACHA_SHOP_UI_REFRESH_MS = 1000;
   const GACHA_CATALOG_RAW_ROW_INDEX_PROP = '__acuRawRowIndex';
 
   const normalizeTrackedText = (text: unknown): string =>
@@ -5436,6 +5446,122 @@ $(async () => {
       }
     },
 
+    // 预编译单条规则（提取内联 flags、获取正则实例、计算超时阈值与最大长度），供表级循环外一次性准备
+    _prepareRule(rule: RegexTransformationRule): {
+      rule: RegexTransformationRule;
+      regex: RegExp | null;
+      timeout: number;
+      maxInputLength: number;
+      error?: string;
+    } {
+      let pattern = rule.pattern;
+      let flags = rule.flags || {};
+      const extracted = this._extractFlags(pattern);
+      if (extracted.patternWithoutFlags !== pattern) {
+        pattern = extracted.patternWithoutFlags;
+        flags = { ...flags, ...extracted.flags };
+      }
+      if (flags.global === undefined) {
+        flags = { ...flags, global: true };
+      }
+      const regex = this._getRegex(pattern, flags);
+      if (!regex) {
+        return {
+          rule,
+          regex: null,
+          timeout: 50,
+          maxInputLength: rule.security?.maxInputLength || 10000,
+          error: '无效的正则表达式',
+        };
+      }
+      return {
+        rule,
+        regex,
+        timeout: this._getTimeoutForRule(rule),
+        maxInputLength: rule.security?.maxInputLength || 10000,
+      };
+    },
+
+    // 使用预编译规则执行单格替换，避免内层循环重复 _extractFlags / _getRegex / _scoreRegexComplexity
+    _applyPreparedRule(
+      value: unknown,
+      prepared: {
+        rule: RegexTransformationRule;
+        regex: RegExp | null;
+        timeout: number;
+        maxInputLength: number;
+        error?: string;
+      },
+    ): RegexTransformResult {
+      if (value === null || value === undefined) {
+        return { success: true, oldValue: '', newValue: '', matched: false };
+      }
+      const strValue = String(value);
+      if (!prepared.regex) {
+        return {
+          success: false,
+          oldValue: strValue,
+          newValue: strValue,
+          matched: false,
+          error: prepared.error || '无效的正则表达式',
+        };
+      }
+      if (strValue.length > prepared.maxInputLength) {
+        return {
+          success: false,
+          oldValue: strValue,
+          newValue: strValue,
+          matched: false,
+          error: `输入长度超过限制(${prepared.maxInputLength})`,
+        };
+      }
+      try {
+        prepared.regex.lastIndex = 0;
+        const startTime = Date.now();
+        let newValue: string;
+        switch (prepared.rule.operation) {
+          case 'replace':
+            newValue = strValue.replace(prepared.regex, prepared.rule.replacement || '');
+            break;
+          case 'delete':
+            newValue = strValue.replace(prepared.regex, '');
+            break;
+          case 'validate':
+            prepared.regex.test(strValue);
+            newValue = strValue;
+            break;
+          default:
+            newValue = strValue;
+        }
+        const elapsed = Date.now() - startTime;
+        if (elapsed > prepared.timeout) {
+          console.warn('[DICE]RegexTransformationEngine: 正则匹配超时', prepared.rule.pattern, elapsed);
+          return {
+            success: false,
+            oldValue: strValue,
+            newValue: strValue,
+            matched: false,
+            error: `匹配超时(${elapsed}ms > ${prepared.timeout}ms)`,
+          };
+        }
+        return {
+          success: true,
+          oldValue: strValue,
+          newValue,
+          matched: strValue !== newValue,
+        };
+      } catch (e) {
+        console.error('[DICE]RegexTransformationEngine: 正则替换错误', prepared.rule.pattern, e);
+        return {
+          success: false,
+          oldValue: strValue,
+          newValue: strValue,
+          matched: false,
+          error: String(e),
+        };
+      }
+    },
+
     // 对单个值应用规则
     applyToValue(value: string, rule: RegexTransformationRule): RegexTransformResult {
       if (value === null || value === undefined) {
@@ -5446,40 +5572,7 @@ $(async () => {
           matched: false,
         };
       }
-
-      const strValue = String(value);
-
-      // 如果 pattern 包含内联 flags（如 /pattern/flags），先提取它们
-      let pattern = rule.pattern;
-      let flags = rule.flags || {};
-
-      // 检查是否是 /pattern/flags 格式
-      const extracted = this._extractFlags(pattern);
-      if (extracted.patternWithoutFlags !== pattern) {
-        // 如果提取成功，使用提取后的 pattern 和合并后的 flags
-        pattern = extracted.patternWithoutFlags;
-        flags = { ...flags, ...extracted.flags };
-      }
-
-      // 对于数据转换场景，默认使用全局替换（除非明确指定不全局）
-      // 如果 flags 中没有明确设置 global，默认设为 true
-      if (flags.global === undefined) {
-        flags.global = true;
-      }
-
-      const regex = this._getRegex(pattern, flags);
-
-      if (!regex) {
-        return {
-          success: false,
-          oldValue: strValue,
-          newValue: strValue,
-          matched: false,
-          error: '无效的正则表达式',
-        };
-      }
-
-      return this._safeReplace(strValue, rule, regex);
+      return this._applyPreparedRule(value, this._prepareRule(rule));
     },
 
     // 从模式字符串中提取内联flags (例如: /test/g 中的 'g')
@@ -5567,13 +5660,24 @@ $(async () => {
           return { totalApplied: 0, errors: ['没有有效的表格数据'], modifiedSheetKeys: [] };
         }
 
+        // 在表/行/单元格循环外一次性预编译所有启用规则，避免内层单元格循环重复解析正则与 ReDoS 评分
+        const preparedRules = rules
+          .filter(rule => rule.enabled)
+          .map(rule => ({
+            prepared: this._prepareRule(rule),
+            columnSet:
+              rule.scope.type === 'column' && Array.isArray(rule.scope.columnNames)
+                ? new Set(rule.scope.columnNames)
+                : null,
+          }));
+
         // 对每个表格应用规则
         for (const [tableName, tableInfo] of sheetMap.entries()) {
           const { sheet, headers, sheetKey } = tableInfo;
           let tableModified = false;
 
-          for (const rule of rules) {
-            if (!rule.enabled) continue;
+          for (const { prepared, columnSet } of preparedRules) {
+            const rule = prepared.rule;
 
             // 获取规则作用域
             const scope = rule.scope;
@@ -5595,11 +5699,11 @@ $(async () => {
 
                     // 检查列级作用域
                     if (scope.type === 'column') {
-                      if (!scope.columnNames?.includes(columnName)) continue;
+                      if (!columnSet?.has(columnName)) continue;
                     }
 
-                    // 应用规则
-                    const result = this.applyToValue(row[colIndex], rule);
+                    // 应用预编译规则
+                    const result = this._applyPreparedRule(row[colIndex], prepared);
                     if (result.success) {
                       if (result.matched && result.oldValue !== result.newValue) {
                         row[colIndex] = result.newValue;
@@ -5624,12 +5728,12 @@ $(async () => {
 
                     // 检查列级作用域
                     if (scope.type === 'column') {
-                      if (!scope.columnNames?.includes(columnName)) continue;
+                      if (!columnSet?.has(columnName)) continue;
                     }
 
-                    // 应用规则
+                    // 应用预编译规则
                     const oldValue = row[colIndex];
-                    const result = this.applyToValue(oldValue, rule);
+                    const result = this._applyPreparedRule(oldValue, prepared);
 
                     if (result.success) {
                       if (result.matched && result.oldValue !== result.newValue) {
@@ -6974,8 +7078,27 @@ $(async () => {
     },
 
     async getHistory(scope: DiceStatsScope): Promise<Record<string, unknown>[]> {
-      const records = await this.getAll();
-      return filterDiceHistoryByScope(records, scope, getDiceStatsContext())
+      const context = getDiceStatsContext();
+      let records: DiceHistoryStatRecord[];
+      if (typeof queryDiceHistoryByScope === 'function') {
+        try {
+          await this._writeQueue;
+          const db = await this.init();
+          const tx = db.transaction(this.STORE_NAME, 'readonly');
+          records = await queryDiceHistoryByScope<DiceHistoryStatRecord>(
+            tx.objectStore(this.STORE_NAME),
+            scope,
+            context,
+            typeof IDBKeyRange !== 'undefined' ? IDBKeyRange : undefined,
+          );
+        } catch (error) {
+          console.warn('[DICE]DiceHistoryStatsDB 索引查询失败，回退全表扫描:', error);
+          records = filterDiceHistoryByScope(await this.getAll(), scope, context);
+        }
+      } else {
+        records = filterDiceHistoryByScope(await this.getAll(), scope, context);
+      }
+      return records
         .sort((a, b) => b.timestamp - a.timestamp)
         .map(restoreDiceHistoryRecord);
     },
@@ -9380,19 +9503,18 @@ $(async () => {
     // 异步获取ERA变量数据
     async function getEraData() {
       return new Promise(resolve => {
-        const timeoutId = setTimeout(() => {
-          console.warn('[DICE]MvuModule ERA查询超时');
-          resolve(null);
-        }, 5000);
-
         // 尝试获取 eventEmit 和 eventOn（支持 iframe 环境）
         const eventEmit = window.eventEmit || window.parent?.eventEmit;
         const eventOn = window.eventOn || window.parent?.eventOn;
         const eventOff = window.eventOff || window.parent?.eventOff;
+        let settled = false;
+        let timeoutId: ReturnType<typeof setTimeout> | null = null;
 
-        const onResult = detail => {
-          clearTimeout(timeoutId);
-          // 移除事件监听（如果 eventOff 不可用，则忽略）
+        const cleanup = () => {
+          if (timeoutId !== null) {
+            clearTimeout(timeoutId);
+            timeoutId = null;
+          }
           if (typeof eventOff === 'function') {
             try {
               eventOff('era:queryResult', onResult);
@@ -9400,19 +9522,25 @@ $(async () => {
               console.warn('[DICE]MvuModule 移除事件监听失败:', e);
             }
           }
+        };
 
-          // console.log('[DICE]MvuModule 收到ERA查询结果:', JSON.stringify(detail, null, 2));
-          // console.log('[DICE]MvuModule detail.result:', JSON.stringify(detail.result, null, 2));
+        const finish = (value: unknown) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(value);
+        };
+
+        const onResult = detail => {
+          if (settled) return;
 
           if (detail.result && detail.result.error) {
             console.error('[DICE]MvuModule ERA查询失败:', detail.result.error);
-            resolve(null);
+            finish(null);
             return;
           }
 
           const statData = detail.result?.statWithoutMeta || null;
-          // console.log('[DICE]MvuModule 提取的 stat_data:', JSON.stringify(statData, null, 2));
-
           const result = {
             stat_data: statData,
             delta_data: {},
@@ -9424,8 +9552,13 @@ $(async () => {
           cachedEraData = result;
           cachedEraDataChatId = getCurrentChatIdSafe();
 
-          resolve(result);
+          finish(result);
         };
+
+        timeoutId = setTimeout(() => {
+          console.warn('[DICE]MvuModule ERA查询超时');
+          finish(null);
+        }, 5000);
 
         try {
           console.log('[DICE]MvuModule 开始获取ERA数据...');
@@ -9437,23 +9570,20 @@ $(async () => {
 
           if (typeof eventOn !== 'function') {
             console.error('[DICE]MvuModule eventOn 不可用');
-            clearTimeout(timeoutId);
-            resolve(null);
+            finish(null);
             return;
           }
           if (typeof eventEmit !== 'function') {
             console.error('[DICE]MvuModule eventEmit 不可用');
-            clearTimeout(timeoutId);
-            resolve(null);
+            finish(null);
             return;
           }
 
           eventOn('era:queryResult', onResult);
           eventEmit('era:getCurrentVars');
         } catch (e) {
-          clearTimeout(timeoutId);
           console.error('[DICE]MvuModule ERA API调用失败:', e);
-          resolve(null);
+          finish(null);
         }
       });
     }
@@ -9461,38 +9591,56 @@ $(async () => {
     // ERA 变量设置函数
     async function setEraValue(path, newValue) {
       return new Promise(resolve => {
-        const timeoutId = setTimeout(() => {
-          console.warn('[DICE]MvuModule ERA写入超时');
-          resolve(false);
-        }, 5000);
-
         // 尝试获取 eventEmit 和 eventOn（支持 iframe 环境）
         const eventEmit = window.eventEmit || window.parent?.eventEmit;
         const eventOn = window.eventOn || window.parent?.eventOn;
         const eventOff = window.eventOff || window.parent?.eventOff;
+        let settled = false;
+        let timeoutId: ReturnType<typeof setTimeout> | null = null;
 
-        const onWriteDone = detail => {
-          clearTimeout(timeoutId);
-          if (typeof eventOff === 'function') {
-            eventOff('era:writeDone', onWriteDone);
+        const cleanup = () => {
+          if (timeoutId !== null) {
+            clearTimeout(timeoutId);
+            timeoutId = null;
           }
-          console.log('[DICE]MvuModule ERA写入成功');
-          resolve(true);
+          if (typeof eventOff === 'function') {
+            try {
+              eventOff('era:writeDone', onWriteDone);
+            } catch (e) {
+              console.warn('[DICE]MvuModule 移除ERA写入监听失败:', e);
+            }
+          }
         };
+
+        const finish = (ok: boolean) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(ok);
+        };
+
+        const onWriteDone = _detail => {
+          if (settled) return;
+          console.log('[DICE]MvuModule ERA写入成功');
+          finish(true);
+        };
+
+        timeoutId = setTimeout(() => {
+          console.warn('[DICE]MvuModule ERA写入超时');
+          finish(false);
+        }, 5000);
 
         try {
           console.log('[DICE]MvuModule 开始设置ERA变量:', path, newValue);
 
           if (typeof eventOn !== 'function') {
             console.error('[DICE]MvuModule eventOn 不可用');
-            clearTimeout(timeoutId);
-            resolve(false);
+            finish(false);
             return;
           }
           if (typeof eventEmit !== 'function') {
             console.error('[DICE]MvuModule eventEmit 不可用');
-            clearTimeout(timeoutId);
-            resolve(false);
+            finish(false);
             return;
           }
 
@@ -9502,9 +9650,8 @@ $(async () => {
             value: newValue,
           });
         } catch (e) {
-          clearTimeout(timeoutId);
           console.error('[DICE]MvuModule ERA API调用失败:', e);
-          resolve(false);
+          finish(false);
         }
       });
     }
@@ -12181,7 +12328,7 @@ $(async () => {
     automaticGrowth: false,
   };
 
-  const getDiceConfig = () => Store.get(STORAGE_KEY_DICE_CONFIG, DEFAULT_DICE_CONFIG);
+  const getDiceConfig = () => Store.getReadonly(STORAGE_KEY_DICE_CONFIG, DEFAULT_DICE_CONFIG);
   const saveDiceConfig = cfg => {
     const oldCfg = getDiceConfig();
     const newCfg = { ...oldCfg, ...cfg };
@@ -12197,12 +12344,13 @@ $(async () => {
     }
   };
 
-  // [新增] 隐藏用户消息中的投骰结果（也处理输入栏）
-  const hideDiceResultsInUserMessages = () => {
+  // [新增] 隐藏用户消息中的投骰结果（也处理输入栏；支持增量尾窗扫描与全量扫描）
+  const hideDiceResultsInUserMessages = (options?: { fullScan?: boolean; messageId?: number | string }) => {
     try {
       const diceCfg = getDiceConfig();
       const hideInput = diceCfg.hideDiceResultFromUser !== undefined ? diceCfg.hideDiceResultFromUser : false;
       const hideChat = diceCfg.hideDiceResultInChat !== undefined ? diceCfg.hideDiceResultInChat : false;
+      const fullScan = options?.fullScan !== false;
 
       // 统一检定结果标签正则（匹配 <meta:检定结果>...</meta:检定结果>）
       const metaCheckResultRegex = /<meta:检定结果>[\s\S]*?<\/meta:检定结果>/g;
@@ -12254,35 +12402,48 @@ $(async () => {
       }
 
       try {
-        const userMessages = getChatMessages(`0-${lastMessageId}`, { role: 'user' });
+        let rangeExpr = `0-${lastMessageId}`;
+        if (!fullScan) {
+          const explicitId =
+            options?.messageId !== undefined && Number.isInteger(Number(options.messageId))
+              ? Number(options.messageId)
+              : null;
+          if (explicitId !== null && explicitId >= 0 && explicitId <= lastMessageId) {
+            rangeExpr = `${Math.max(0, explicitId - 1)}-${Math.min(lastMessageId, explicitId + 1)}`;
+          } else {
+            rangeExpr = `${Math.max(0, lastMessageId - 3)}-${lastMessageId}`;
+          }
+        }
+        const userMessages = getChatMessages(rangeExpr, { role: 'user' });
         // 如果没有用户消息，直接返回
         if (!userMessages || userMessages.length === 0) {
           return;
         }
 
-        if (hideChat) {
-          // 隐藏模式：处理已存在的消息
-          let hiddenCount = 0;
-          userMessages.forEach(msg => {
+        const getMessageElement = (messageId: number | string) => {
+          if (typeof retrieveDisplayedMessage === 'function') {
             try {
-              const getMessageElement = (messageId: number | string) => {
-                if (typeof retrieveDisplayedMessage === 'function') {
-                  try {
-                    const $el = retrieveDisplayedMessage(messageId);
-                    if ($el && $el.length) return $el;
-                  } catch (e) {
-                    // fallback to DOM selector
-                  }
-                }
-                const idText = String(messageId);
-                const $chat = $('#chat');
-                if (!$chat.length) return $();
-                const $byMesId = $chat.find(
-                  `.mes[mesid="${idText}"], .mes[data-message-id="${idText}"], .mes#mes_${idText}, .message-body[data-message-id="${idText}"]`,
-                );
-                return $byMesId.first();
-              };
+              const $el = retrieveDisplayedMessage(messageId);
+              if ($el && $el.length) return $el;
+            } catch (e) {
+              // fallback to DOM selector
+            }
+          }
+          const idText = String(messageId);
+          const $chat = $('#chat');
+          if (!$chat.length) return $();
+          const $byMesId = $chat.find(
+            `.mes[mesid="${idText}"], .mes[data-message-id="${idText}"], .mes#mes_${idText}, .message-body[data-message-id="${idText}"]`,
+          );
+          return $byMesId.first();
+        };
 
+        if (hideChat) {
+          // 隐藏模式：处理目标消息（增量模式仅处理尾窗 1~2 条用户消息并跳过已标记楼层）
+          let hiddenCount = 0;
+          const targetMessages = fullScan ? userMessages : userMessages.slice(-2);
+          targetMessages.forEach(msg => {
+            try {
               const $msgElement = getMessageElement(msg.message_id);
               if (!$msgElement || !$msgElement.length) {
                 return;
@@ -12299,10 +12460,16 @@ $(async () => {
                 }
               }
 
+              // 已处理楼层 O(1) 跳过，避免重复读取 .text() / .html()
+              if ($mesText.attr('data-acu-dice-hidden') === '1') {
+                return;
+              }
+
               // 获取当前DOM显示的文本
               const currentDomText = $mesText.text();
-              // 如果已经是占位符，跳过
+              // 如果已经是占位符，打标并跳过
               if (currentDomText.includes('[投骰结果已隐藏]')) {
+                $mesText.attr('data-acu-dice-hidden', '1');
                 return;
               }
 
@@ -12328,6 +12495,7 @@ $(async () => {
 
               if (modifiedHtml !== currentHtml) {
                 $mesText.html(modifiedHtml);
+                $mesText.attr('data-acu-dice-hidden', '1');
                 hiddenCount++;
                 return;
               }
@@ -12337,6 +12505,7 @@ $(async () => {
               const replacedText = currentDomText.replace(metaRegex, '[投骰结果已隐藏]');
               if (replacedText !== currentDomText) {
                 $mesText.text(replacedText);
+                $mesText.attr('data-acu-dice-hidden', '1');
                 hiddenCount++;
                 return;
               }
@@ -12349,6 +12518,7 @@ $(async () => {
                 } else {
                   $mesText.text(replacedFromOriginal);
                 }
+                $mesText.attr('data-acu-dice-hidden', '1');
                 hiddenCount++;
               }
             } catch (e) {
@@ -12358,9 +12528,12 @@ $(async () => {
           if (hiddenCount === 0) {
             const $chat = $('#chat');
             if ($chat.length) {
-              $chat.find('.mes, .message-body').each((_, elem) => {
+              const $candidates = $chat.find('.mes, .message-body');
+              const $scanTargets = fullScan ? $candidates : $candidates.slice(-4);
+              $scanTargets.each((_, elem) => {
                 const $elem = $(elem);
                 const $target = $elem.find('.mes_text').length ? $elem.find('.mes_text') : $elem;
+                if ($target.attr('data-acu-dice-hidden') === '1') return;
                 const html = $target.html() || '';
                 let replaced = html.replace(
                   /(&lt;|<)meta:检定结果(&gt;|>)[\s\S]*?(&lt;|<)\/meta:检定结果(&gt;|>)/g,
@@ -12371,6 +12544,7 @@ $(async () => {
                 }
                 if (replaced !== html) {
                   $target.html(replaced);
+                  $target.attr('data-acu-dice-hidden', '1');
                   hiddenCount++;
                 }
               });
@@ -12384,24 +12558,6 @@ $(async () => {
           let restoredCount = 0;
           userMessages.forEach(msg => {
             try {
-              const getMessageElement = (messageId: number | string) => {
-                if (typeof retrieveDisplayedMessage === 'function') {
-                  try {
-                    const $el = retrieveDisplayedMessage(messageId);
-                    if ($el && $el.length) return $el;
-                  } catch (e) {
-                    // fallback to DOM selector
-                  }
-                }
-                const idText = String(messageId);
-                const $chat = $('#chat');
-                if (!$chat.length) return $();
-                const $byMesId = $chat.find(
-                  `.mes[mesid="${idText}"], .mes[data-message-id="${idText}"], .mes#mes_${idText}, .message-body[data-message-id="${idText}"]`,
-                );
-                return $byMesId.first();
-              };
-
               const $msgElement = getMessageElement(msg.message_id);
               if (!$msgElement || !$msgElement.length) return;
 
@@ -12410,10 +12566,10 @@ $(async () => {
 
               // 如果显示的是占位符，从消息数据恢复原始文本
               const currentText = $mesText.text();
-              if (currentText.includes('[投骰结果已隐藏]')) {
-                // 从消息数据获取原始文本
+              if (currentText.includes('[投骰结果已隐藏]') || $mesText.attr('data-acu-dice-hidden') === '1') {
+                $mesText.removeAttr('data-acu-dice-hidden');
                 const originalText = msg.message || '';
-                if (originalText) {
+                if (originalText && currentText.includes('[投骰结果已隐藏]')) {
                   $mesText.text(originalText);
                   restoredCount++;
                 }
@@ -16094,16 +16250,29 @@ ${attributeScaleStr}`,
 
     console.info(`${debugPrefix} 模板修改汇总`, { modified, presetId: preset.id });
     if (modified && typeof dbApi.importTemplateFromData === 'function') {
+      if (typeof dbApi.isTableFillInProgress === 'function' && dbApi.isTableFillInProgress()) {
+        console.warn(`${debugPrefix} 当前数据库正在执行填表任务，已跳过自动同步表格模板`, { presetId: preset.id });
+        if (window.toastr) {
+          window.toastr.warning('当前数据库正在填表，请等待填表完成后再同步表格模板');
+        }
+        return;
+      }
       console.info(`${debugPrefix} 准备保存模板`, { presetId: preset.id, scope: 'chat' });
       dbApi
         .importTemplateFromData(template, { scope: 'chat' })
-        .then((result: TemplateImportResultDebug) => {
+        .then((result: TemplateImportResultDebug & { postCommitWarning?: string; warning?: string; runtimeReady?: boolean }) => {
           console.info(`${debugPrefix} importTemplateFromData 返回`, {
             presetId: preset.id,
             result,
           });
           if (result.success) {
             console.log('[DICE] updateTemplateForActiveCheckPreset 已更新表格模板，预设:', preset.id);
+            const runtimeWarning = result.postCommitWarning || result.warning;
+            if (runtimeWarning || result.runtimeReady === false) {
+              const warningMsg = runtimeWarning || '表格模板已保存，但数据库运行时尚未就绪，请稍后核对或重载当前聊天。';
+              console.warn(`${debugPrefix} 模板导入后运行时提醒:`, warningMsg);
+              if (window.toastr) window.toastr.warning(warningMsg, '表格模板提示');
+            }
           } else {
             console.error('[DICE] updateTemplateForActiveCheckPreset 保存模板失败:', result.message);
           }
@@ -16333,16 +16502,29 @@ ${attributeScaleStr}`;
 
     // 9. 使用数据库 API 保存模板
     if (modified && typeof dbApi.importTemplateFromData === 'function') {
+      if (typeof dbApi.isTableFillInProgress === 'function' && dbApi.isTableFillInProgress()) {
+        console.warn(`${debugPrefix} 当前数据库正在执行填表任务，已跳过自动同步表格模板`, { presetId });
+        if (window.toastr) {
+          window.toastr.warning('当前数据库正在填表，请等待填表完成后再同步表格模板');
+        }
+        return;
+      }
       console.info(`${debugPrefix} 准备保存模板`, { presetId, scope: 'chat' });
       dbApi
         .importTemplateFromData(template, { scope: 'chat' })
-        .then((result: TemplateImportResultDebug) => {
+        .then((result: TemplateImportResultDebug & { postCommitWarning?: string; warning?: string; runtimeReady?: boolean }) => {
           console.info(`${debugPrefix} importTemplateFromData 返回`, {
             presetId,
             result,
           });
           if (result.success) {
             console.log('[DICE] updateTemplateForActivePreset 已更新表格模板，预设:', presetId);
+            const runtimeWarning = result.postCommitWarning || result.warning;
+            if (runtimeWarning || result.runtimeReady === false) {
+              const warningMsg = runtimeWarning || '表格模板已保存，但数据库运行时尚未就绪，请稍后核对或重载当前聊天。';
+              console.warn(`${debugPrefix} 模板导入后运行时提醒:`, warningMsg);
+              if (window.toastr) window.toastr.warning(warningMsg, '表格模板提示');
+            }
           } else {
             console.error('[DICE] updateTemplateForActivePreset 保存模板失败:', result.message);
           }
@@ -20171,26 +20353,80 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     chatDataSyncTimer = null;
   };
 
-  const startChatDataSync = () => {
+  const startChatDataSync = (options?: { previousFingerprint?: string }) => {
     stopChatDataSync();
     const contextId = getCurrentContextFingerprint();
-    const deadline = Date.now() + 60_000;
-    // API 出现不代表聊天数据已恢复；部分后端恢复数据时不会发出表格更新回调。
-    // 保留完整的加载观察窗口，避免将模板或分阶段加载的第一批数据视为最终结果。
+    const startedAt = Date.now();
+    const deadline = startedAt + 15_000;
+    const previousFingerprint = String(options?.previousFingerprint || '');
+    let stableCount = 0;
+    let fastTicksRemaining = 4;
+    let delayMs = 500;
+    let cachedFingerprint = createSheetDataFingerprint(cachedRawData);
+
+    const hasValidSheetData = (data: unknown): boolean => {
+      if (!data || typeof data !== 'object') return false;
+      return Object.keys(data as Record<string, unknown>).some(key => key.startsWith('sheet_'));
+    };
+
+    // API 出现不代表聊天数据已恢复；按退避节奏观察并在新聊天有效数据连续稳定 2 次或收到更新回调后提前终止。
     const sync = () => {
       chatDataSyncTimer = null;
       if (getCurrentContextFingerprint() !== contextId) return;
       if (!hasUnsavedChanges && !isSaving && !isEditingOrder) {
-        const latestData = getTableData({ silent: true });
-        if (latestData && !isSameSheetData(cachedRawData, latestData)) {
-          cachedRawData = latestData;
-          console.info('[DICE]聊天数据库数据已更新，刷新界面');
-          renderInterface();
+        let latestRef: unknown = null;
+        let usedLiveRef = false;
+        if (
+          typeof getCore === 'function' &&
+          typeof readRuntimeTableDataReference === 'function' &&
+          typeof cloneRuntimeDataValue === 'function'
+        ) {
+          try {
+            const api = getCore().getDB();
+            if (api) {
+              latestRef = readRuntimeTableDataReference(api);
+              usedLiveRef = true;
+            }
+          } catch {
+            usedLiveRef = false;
+          }
+        }
+        const candidateData = usedLiveRef ? latestRef : getTableData({ silent: true });
+        if (candidateData) {
+          const validSheets = hasValidSheetData(candidateData);
+          // 每次直接基于当前表内容计算指纹，避免后端原地修改 content 而顶层对象引用不变时漏检。
+          const candidateFingerprint = createSheetDataFingerprint(candidateData);
+          const stillShowingPreviousChat = Boolean(previousFingerprint && candidateFingerprint === previousFingerprint);
+          const changed = Boolean(candidateFingerprint && candidateFingerprint !== cachedFingerprint);
+          if (changed) {
+            cachedRawData = usedLiveRef ? cloneRuntimeDataValue(candidateData) : candidateData;
+            cachedFingerprint = candidateFingerprint;
+            stableCount = 0;
+            fastTicksRemaining = 2;
+            delayMs = 500;
+            console.info('[DICE]聊天数据库数据已更新，刷新界面');
+            renderInterface();
+          } else if (validSheets && !stillShowingPreviousChat) {
+            stableCount += 1;
+            if (stableCount >= 2) {
+              stopChatDataSync();
+              return;
+            }
+          }
         }
       }
-      if (Date.now() < deadline) chatDataSyncTimer = setTimeout(sync, 500);
+      const now = Date.now();
+      if (now >= deadline) return;
+      if (fastTicksRemaining > 0) {
+        fastTicksRemaining -= 1;
+        delayMs = 500;
+      } else {
+        delayMs = Math.min(4000, delayMs * 2);
+      }
+      const nextDelay = Math.min(delayMs, Math.max(1, deadline - now));
+      chatDataSyncTimer = setTimeout(sync, nextDelay);
     };
-    chatDataSyncTimer = setTimeout(sync, 500);
+    chatDataSyncTimer = setTimeout(sync, delayMs);
   };
 
   const getAttributeTableData = () => {
@@ -20316,6 +20552,20 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         };
         // 先标记楼层，重复事件或重载不能再次投成长骰。
         await persist();
+        const sharedRawData = hasUnsavedChanges || isEditingOrder ? null : getTableData({ silent: true });
+        const modifiedSheetKeys = new Set<string>();
+        const pendingGrownItems: Array<{
+          candidate: GrowthCandidate;
+          record: Record<string, unknown>;
+          detail: string;
+        }> = [];
+        const completedItems: Array<{
+          candidate: GrowthCandidate;
+          record: Record<string, unknown>;
+          detail?: string;
+          isError?: boolean;
+        }> = [];
+
         for (const candidate of candidates) {
           if (!isCurrent()) return;
           const record: Record<string, unknown> = {
@@ -20328,10 +20578,11 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
           ledger.results.push(record);
           try {
             if (hasUnsavedChanges || isEditingOrder) throw new Error('存在未保存的表格编辑，已跳过本次成长以保护编辑内容');
-            const rawData = getTableData({ silent: true });
-            if (!rawData) throw new Error('数据库数据尚未就绪，未执行成长');
+            if (!sharedRawData) throw new Error('数据库数据尚未就绪，未执行成长');
             const resolvedName = resolveAttributeAliasName('<user>', candidate.attributeName).name;
-            const attribute = getFullAttributesForCharacter('<user>', rawData).find(attr => attr.name === resolvedName);
+            const attribute = getFullAttributesForCharacter('<user>', sharedRawData).find(
+              attr => attr.name === resolvedName,
+            );
             if (!attribute) throw new Error(`主角属性「${candidate.attributeName}」不存在，未使用默认值成长`);
             const growth = rollAttributeGrowth(
               attribute.value,
@@ -20339,41 +20590,72 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
               candidate.criticalSuccess === true,
             );
             Object.assign(record, growth, { attributeName: attribute.name, status: 'processing' });
-            await persist();
             if (!isCurrent()) return;
             if (growth.status === 'grown') {
               if (hasUnsavedChanges || isEditingOrder) throw new Error('表格开始编辑，已取消本次成长写入');
               const updated = await updateSingleAttribute('<user>', attribute.name, 'set', growth.newValue, {
-                dataOverride: rawData,
+                dataOverride: sharedRawData,
                 min: 0,
                 max: 100,
               });
               if (!updated.success || !updated.modifiedSheetKey) throw new Error(updated.error || '成长属性更新失败');
-              if (!isCurrent()) return;
-              // 已在保存队列内，直接使用底层保存，避免队列自等待。
-              await performSaveDataOnly(rawData, [updated.modifiedSheetKey]);
-            }
-            if (!isCurrent()) return;
-            record.status = growth.status;
-            const detail =
-              growth.status === 'grown'
-                ? `${attribute.name}：${candidate.criticalSuccess ? '大成功，必定成长' : `成长骰 ${growth.roll}`}，增加骰 ${growth.gainRoll}，${growth.oldValue} → ${growth.newValue}`
-                : growth.status === 'capped'
+              modifiedSheetKeys.add(updated.modifiedSheetKey);
+              const detail = `${attribute.name}：${candidate.criticalSuccess ? '大成功，必定成长' : `成长骰 ${growth.roll}`}，增加骰 ${growth.gainRoll}，${growth.oldValue} → ${growth.newValue}`;
+              pendingGrownItems.push({ candidate, record, detail });
+            } else {
+              record.status = growth.status;
+              const detail =
+                growth.status === 'capped'
                   ? `${attribute.name}已达到 100，无需成长`
                   : `${attribute.name}：成长骰 ${growth.roll}，未通过，属性保持 ${growth.oldValue}`;
-            console.info(`[DICE][成长] ${detail}`);
-            if (window.toastr) window.toastr.info(escapeHtml(detail), '成长检定');
+              completedItems.push({ candidate, record, detail });
+            }
           } catch (error) {
             record.status = 'error';
             record.error = getRuntimeErrorMessage(error);
             console.error('[DICE][成长] 结算失败:', error);
-            if (isCurrent() && window.toastr) window.toastr.error(escapeHtml(String(record.error)), '成长检定');
+            completedItems.push({ candidate, record, isError: true });
           }
-          await persist();
-          await updateAutomaticGrowthHistory(candidate.checkId, record as GrowthHistoryResult);
         }
+
+        // 多属性同时成长合并为单次数据库写入，避免每项重复落盘与刷新世界书。
+        if (pendingGrownItems.length > 0 && sharedRawData && modifiedSheetKeys.size > 0) {
+          try {
+            if (!isCurrent()) return;
+            if (hasUnsavedChanges || isEditingOrder) throw new Error('表格开始编辑，已取消本次成长写入');
+            await performSaveDataOnly(sharedRawData, [...modifiedSheetKeys]);
+            if (!isCurrent()) return;
+            for (const item of pendingGrownItems) {
+              item.record.status = 'grown';
+              completedItems.push({ candidate: item.candidate, record: item.record, detail: item.detail });
+            }
+          } catch (error) {
+            const errorMessage = getRuntimeErrorMessage(error);
+            console.error('[DICE][成长] 合并写入失败:', error);
+            for (const item of pendingGrownItems) {
+              item.record.status = 'error';
+              item.record.error = errorMessage;
+              completedItems.push({ candidate: item.candidate, record: item.record, isError: true });
+            }
+          }
+        }
+
         ledger.status = 'settled';
         await persist();
+        const toastedErrors = new Set<string>();
+        for (const item of completedItems) {
+          if (item.isError) {
+            const msg = String(item.record.error || '未知错误');
+            if (isCurrent() && window.toastr && !toastedErrors.has(msg)) {
+              toastedErrors.add(msg);
+              window.toastr.error(escapeHtml(msg), '成长检定');
+            }
+          } else if (item.detail) {
+            console.info(`[DICE][成长] ${item.detail}`);
+            if (isCurrent() && window.toastr) window.toastr.info(escapeHtml(item.detail), '成长检定');
+          }
+          await updateAutomaticGrowthHistory(item.candidate.checkId, item.record as GrowthHistoryResult);
+        }
         if (isCurrent()) renderInterface();
       });
     } catch (error) {
@@ -20430,16 +20712,27 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
   } catch (e) {
     console.warn('[DICE]ACU Error:', e);
   }
-  // [优化] 智能更新控制器：后端数据变动时，自动更新快照
+  // [优化] 智能更新控制器：后端数据变动时，只读窥视快照并避免重复全库校验
   const UpdateController = {
     _lastValidationCount: 0,
+    _lastValidatedDataRef: null as unknown,
+    _validationTimer: null as ReturnType<typeof setTimeout> | null,
+
+    recordValidationResult(rawData: unknown, errorCount: number) {
+      this._lastValidatedDataRef = rawData;
+      this._lastValidationCount = errorCount;
+      updateValidationIndicator(errorCount);
+    },
 
     handleUpdate: () => {
       // === 更新拦截逻辑（检查启用了 intercept 的规则） ===
       let newData: unknown = null;
       try {
-        const snapshot = loadSnapshot();
+        const snapshot = peekSnapshot();
         newData = getTableData({ silent: true });
+        if (newData && hasSheetKeys(newData)) {
+          stopChatDataSync();
+        }
         if (snapshot && newData) {
           const rules = ValidationRuleManager.getEnabledRules();
           const violations = ValidationEngine.checkTableRules(snapshot, newData, rules);
@@ -20462,32 +20755,25 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         return;
       }
 
-      // 直接触发渲染，让 renderInterface 内部处理数据获取和差异计算
-      // 注意：不要在这里更新快照！快照只在用户主动保存时更新
+      // 直接触发渲染，让 renderInterface 内部处理数据获取、差异计算与验证计数更新
       renderInterface();
 
-      // 执行实时验证
-      setTimeout(() => {
+      // 仅当 renderInterface 未在渲染期完成验证（如设置面板打开或折叠）时兜底执行一次实时验证
+      if (UpdateController._validationTimer !== null) {
+        clearTimeout(UpdateController._validationTimer);
+      }
+      UpdateController._validationTimer = setTimeout(() => {
+        UpdateController._validationTimer = null;
         try {
-          const rawData = cachedRawData || getTableData();
-          if (rawData) {
-            const errors = ValidationEngine.validateAllData(rawData);
-            const newCount = errors.length;
-
-            // 只有当错误数量增加时才弹出提示
-            if (newCount > UpdateController._lastValidationCount && newCount > 0) {
-              // 错误数量已增加
-            }
-
-            UpdateController._lastValidationCount = newCount;
-
-            // 更新导航栏指示器
-            updateValidationIndicator(newCount);
+          const rawData = cachedRawData || getTableData({ silent: true });
+          if (rawData && rawData !== UpdateController._lastValidatedDataRef) {
+            const newCount = ValidationEngine.getErrorCount(rawData);
+            UpdateController.recordValidationResult(rawData, newCount);
           }
         } catch (e) {
           console.error('[DICE]ACU 验证执行失败:', e);
         }
-      }, 100);
+      }, 120);
     },
   };
 
@@ -20577,16 +20863,61 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
   };
 
   const FONTS = [
-    { id: 'default', name: '系统默认 (Modern)', val: `'Segoe UI', 'Microsoft YaHei', sans-serif` },
-    { id: 'hanchan', name: '寒蝉全圆体', val: `"寒蝉全圆体", sans-serif` },
-    { id: 'maple', name: 'Maple Mono (代码风)', val: `"Maple Mono NF CN", monospace` },
-    { id: 'huiwen', name: '汇文明朝体 (Huiwen)', val: `"Huiwen-mincho", serif` },
-    { id: 'cooper', name: 'Cooper正楷', val: `"CooperZhengKai", serif` },
-    { id: 'yffyt', name: 'YFFYT (艺术体)', val: `"YFFYT", sans-serif` },
-    { id: 'fusion', name: 'Fusion Pixel (像素风)', val: `"Fusion Pixel 12px M latin", monospace` },
-    { id: 'wenkai', name: '霞鹜文楷 (WenKai)', val: `"LXGW WenKai", serif` },
-    { id: 'notosans', name: '思源黑体 (Noto Sans)', val: `"Noto Sans CJK", sans-serif` },
-    { id: 'zhuque', name: '朱雀仿宋 (Zhuque)', val: `"Zhuque Fangsong (technical preview)", serif` },
+    { id: 'default', name: '系统默认 (Modern)', val: `'Segoe UI', 'Microsoft YaHei', sans-serif`, cssUrl: '' },
+    {
+      id: 'hanchan',
+      name: '寒蝉全圆体',
+      val: `"寒蝉全圆体", sans-serif`,
+      cssUrl: 'https://fontsapi.zeoseven.com/3/main/result.css',
+    },
+    {
+      id: 'maple',
+      name: 'Maple Mono (代码风)',
+      val: `"Maple Mono NF CN", monospace`,
+      cssUrl: 'https://fontsapi.zeoseven.com/442/main/result.css',
+    },
+    {
+      id: 'huiwen',
+      name: '汇文明朝体 (Huiwen)',
+      val: `"Huiwen-mincho", serif`,
+      cssUrl: 'https://fontsapi.zeoseven.com/256/main/result.css',
+    },
+    {
+      id: 'cooper',
+      name: 'Cooper正楷',
+      val: `"CooperZhengKai", serif`,
+      cssUrl: 'https://fontsapi.zeoseven.com/482/main/result.css',
+    },
+    {
+      id: 'yffyt',
+      name: 'YFFYT (艺术体)',
+      val: `"YFFYT", sans-serif`,
+      cssUrl: 'https://fontsapi.zeoseven.com/446/main/result.css',
+    },
+    {
+      id: 'fusion',
+      name: 'Fusion Pixel (像素风)',
+      val: `"Fusion Pixel 12px M latin", monospace`,
+      cssUrl: 'https://fontsapi.zeoseven.com/570/main/result.css',
+    },
+    {
+      id: 'wenkai',
+      name: '霞鹜文楷 (WenKai)',
+      val: `"LXGW WenKai", serif`,
+      cssUrl: 'https://fontsapi.zeoseven.com/292/main/result.css',
+    },
+    {
+      id: 'notosans',
+      name: '思源黑体 (Noto Sans)',
+      val: `"Noto Sans CJK", sans-serif`,
+      cssUrl: 'https://fontsapi.zeoseven.com/69/main/result.css',
+    },
+    {
+      id: 'zhuque',
+      name: '朱雀仿宋 (Zhuque)',
+      val: `"Zhuque Fangsong (technical preview)", serif`,
+      cssUrl: 'https://fontsapi.zeoseven.com/7/main/result.css',
+    },
   ];
 
   // 主题维护提示：这里控制设置界面的骰子系统主题选项。
@@ -20740,6 +21071,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
 
   const ACU_DATABASE_NEW_UI_MENU_SELECTOR = '#acu-v2-menu-item';
   const ACU_DATABASE_NEW_UI_API_METHODS = [
+    'open',
     'openApp',
     'openMain',
     'openNewUI',
@@ -20851,6 +21183,13 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         const opened = await runMaybeAsyncDatabaseUiOpener(() => method.call(api), '数据库新 UI 入口');
         if (opened) return true;
       }
+    }
+
+    for (const targetWindow of collectAccessibleRuntimeWindows()) {
+      const api = (targetWindow as any).AutoCardUpdaterAPI;
+      if (!api || typeof api.openSettings !== 'function') continue;
+      const opened = await runMaybeAsyncDatabaseUiOpener(() => api.openSettings.call(api), '数据库设置入口');
+      if (opened) return true;
     }
 
     return false;
@@ -21007,13 +21346,25 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       const manualButton =
         candidateButtons.find(button => {
           const text = normalizeDatabaseUiText(button.textContent);
+          return !isDatabaseButtonDisabled(button) && button.matches('button.acu-btn--primary') && text.includes('执行手动填表');
+        }) ||
+        candidateButtons.find(button => {
+          const text = normalizeDatabaseUiText(button.textContent);
           return !isDatabaseButtonDisabled(button) && text.includes('执行手动填表');
         }) ||
         candidateButtons.find(button => {
           const text = normalizeDatabaseUiText(button.textContent);
           return !isDatabaseButtonDisabled(button) && text.includes('交火索引已启用');
         }) ||
-        candidateButtons.find(button => !isDatabaseButtonDisabled(button));
+        candidateButtons.find(button => {
+          const text = normalizeDatabaseUiText(button.textContent);
+          return (
+            !isDatabaseButtonDisabled(button) &&
+            button.matches('button.acu-btn--primary') &&
+            !text.includes('追平') &&
+            !text.includes('补填')
+          );
+        });
 
       if (manualButton) return { status: 'found', button: manualButton };
 
@@ -21157,10 +21508,10 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
 
     for (const targetWindow of collectAccessibleRuntimeWindows()) {
       const apiEntries = [
-        { source: '新版数据库 manualUpdate API', api: (targetWindow as any).AutoCardUpdaterV2API },
         ...(includeLegacyApi
-          ? [{ source: '旧版数据库 manualUpdate API', api: (targetWindow as any).AutoCardUpdaterAPI }]
+          ? [{ source: '数据库官方 manualUpdate API', api: (targetWindow as any).AutoCardUpdaterAPI }]
           : []),
+        { source: '新版数据库 manualUpdate API', api: (targetWindow as any).AutoCardUpdaterV2API },
       ];
 
       for (const { source, api } of apiEntries) {
@@ -21196,14 +21547,11 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
   };
 
   const runDatabaseManualUpdate = async (): Promise<DatabaseManualUpdateResult> => {
-    const newUiApiResult = await runDatabaseManualUpdateViaApi({ includeLegacyApi: false });
-    if (newUiApiResult.status !== 'unavailable') return newUiApiResult;
+    const officialApiResult = await runDatabaseManualUpdateViaApi({ includeLegacyApi: true });
+    if (officialApiResult.status !== 'unavailable') return officialApiResult;
 
     const newUiButtonResult = await runDatabaseManualUpdateViaNewUiButton();
     if (newUiButtonResult.status !== 'unavailable') return newUiButtonResult;
-
-    const legacyApiResult = await runDatabaseManualUpdateViaApi({ includeLegacyApi: true });
-    if (legacyApiResult.status === 'updated') return legacyApiResult;
 
     const legacyButtonResult = runDatabaseManualUpdateViaLegacyButton();
     if (legacyButtonResult.status === 'updated') return legacyButtonResult;
@@ -21216,7 +21564,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       };
     }
 
-    return legacyApiResult.status === 'unavailable' ? legacyButtonResult : legacyApiResult;
+    return legacyButtonResult;
   };
 
   const getDatabaseManualUpdateErrorMessage = (error: unknown, fallback: string): string => {
@@ -23641,27 +23989,72 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     },
   });
 
-  // 所有配置、商城和缓存统一由 IndexedDB 存储，快照另有按聊天读取的缓存层。
+  // 所有配置、商城和缓存统一由 IndexedDB 存储；带原始串校验的解析缓存避免热路径重复 JSON.parse。
   const Store = {
-    get: (key, def = null) => {
+    _parsedCache: new Map<string, { raw: string; value: unknown }>(),
+    _readCached(key: string): { hit: boolean; value: unknown } {
+      const raw = diceStorage.getItem(key);
+      if (raw === null || raw === undefined) {
+        this._parsedCache.delete(key);
+        return { hit: false, value: null };
+      }
+      const cached = this._parsedCache.get(key);
+      if (cached && cached.raw === raw) {
+        return { hit: true, value: cached.value };
+      }
+      const parsed = JSON.parse(raw);
+      if (this._parsedCache.size >= 256) {
+        const oldestKey = this._parsedCache.keys().next().value;
+        if (oldestKey !== undefined) this._parsedCache.delete(oldestKey);
+      }
+      this._parsedCache.set(key, { raw, value: parsed });
+      return { hit: true, value: parsed };
+    },
+    getReadonly(key, def = null) {
       try {
-        return JSON.parse(diceStorage.getItem(key)) ?? def;
+        const result = this._readCached(key);
+        return result.hit ? (result.value ?? def) : def;
       } catch {
+        this._parsedCache.delete(key);
         return def;
       }
     },
-    set: (key, val): boolean => {
+    get(key, def = null) {
       try {
-        diceStorage.setItem(key, JSON.stringify(val));
+        const result = this._readCached(key);
+        if (!result.hit || result.value === null || result.value === undefined) return def;
+        const val = result.value;
+        // 原始类型不可变可直接返回；对象/数组返回独立副本防止调用方原地修改污染缓存。
+        if (typeof val !== 'object') return val;
+        return typeof structuredClone === 'function' ? structuredClone(val) : JSON.parse(JSON.stringify(val));
+      } catch {
+        this._parsedCache.delete(key);
+        return def;
+      }
+    },
+    set(key, val): boolean {
+      try {
+        const serialized = JSON.stringify(val);
+        diceStorage.setItem(key, serialized);
+        if (val === null || val === undefined || typeof val !== 'object') {
+          this._parsedCache.set(key, { raw: serialized, value: val });
+        } else {
+          // 清理旧缓存，下次读取按最新序列化串重建，避免外部继续修改 val 污染缓存。
+          this._parsedCache.delete(key);
+        }
         return true;
       } catch (e) {
         console.error('[DICE]ACU Store 配置更新失败', e);
         return false;
       }
     },
+    invalidate(key?: string) {
+      if (key === undefined) this._parsedCache.clear();
+      else this._parsedCache.delete(key);
+    },
   };
 
-  const getActiveTabState = () => Store.get(STORAGE_KEY_ACTIVE_TAB);
+  const getActiveTabState = () => Store.getReadonly(STORAGE_KEY_ACTIVE_TAB);
   const saveActiveTabState = v => Store.set(STORAGE_KEY_ACTIVE_TAB, v);
 
   let cleanupGlobalInteractionOutsideCapture: (() => void) | null = null;
@@ -23707,13 +24100,15 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
 
   const getSavedTableOrder = () => Store.get(STORAGE_KEY_TABLE_ORDER);
   const saveTableOrder = v => Store.set(STORAGE_KEY_TABLE_ORDER, v);
-  const getCollapsedState = () => Store.get(STORAGE_KEY_IS_COLLAPSED, false);
+  const getCollapsedState = () => Store.getReadonly(STORAGE_KEY_IS_COLLAPSED, false);
   const saveCollapsedState = v => Store.set(STORAGE_KEY_IS_COLLAPSED, v);
   // [新增] 选项面板独立折叠状态管理
-  const getOptionsCollapsedState = () => Store.get(STORAGE_KEY_OPTIONS_COLLAPSED, false);
+  const getOptionsCollapsedState = () => Store.getReadonly(STORAGE_KEY_OPTIONS_COLLAPSED, false);
   const saveOptionsCollapsedState = v => Store.set(STORAGE_KEY_OPTIONS_COLLAPSED, v);
   // 同步返回内存中的独立副本；IndexedDB 首次读取由渲染入口等待。
   const loadSnapshot = () => reviewSnapshotStore.get(String(getCurrentContextFingerprint()));
+  // 只读无克隆窥视内存快照，供 Diff/校验等只读路径消除整库 structuredClone。
+  const peekSnapshot = () => reviewSnapshotStore.peek(String(getCurrentContextFingerprint()));
 
   const saveSnapshot = v => {
     if (!v || typeof v !== 'object') return false;
@@ -36418,6 +36813,8 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
 
     if (!(await reviewSnapshotStore.clear())) throw new Error('清理 IndexedDB 审核快照失败，请查看控制台');
     diceStorage.clear();
+    invalidateGachaStateMemoryCache();
+    Store.invalidate();
     await diceStorage.flush();
 
     await Promise.allSettled([LocalAvatarDB.clearAll(), FavoritesDB.clear(), DiceHistoryStatsDB.clear()]);
@@ -36666,7 +37063,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       .map((cell, idx) => {
         if (idx === 0) return ''; // 跳过索引列
         const headerName = headers[idx] || `列 ${idx}`;
-        const val = cell || '';
+        const val = cell ?? '';
         // 自动高度的 textarea
         return `
                 <div class="acu-card-edit-field">
@@ -36719,44 +37116,59 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     dialog.find('#dlg-card-cancel').click(closeDialog);
 
     // 保存逻辑：使用即时保存 + 单行快照更新（保留其他行的AI变更高亮）
-    dialog.find('#dlg-card-save').click(async () => {
-      let rawData = cachedRawData || getTableData() || loadSnapshot();
-      if (rawData && rawData[tableKey]) {
-        const currentRow = rawData[tableKey]?.content?.[rowIndex + 1];
-        if (!currentRow) {
-          closeDialog();
-          return;
-        }
-        const nextRow = [...currentRow];
-        let hasChanges = false;
-        dialog.find('textarea').each(function () {
-          const colIdx = parseInt($(this).data('col'));
-          const newVal = $(this).val();
-          if (String(nextRow[colIdx]) !== String(newVal)) {
-            hasChanges = true;
-            nextRow[colIdx] = newVal;
+    let isSubmitting = false;
+    const $saveBtn = dialog.find('#dlg-card-save');
+    const originalSaveBtnHtml = $saveBtn.html();
+    $saveBtn.click(async () => {
+      if (isSubmitting) return;
+      isSubmitting = true;
+      $saveBtn.prop('disabled', true).html('<i class="fa-solid fa-spinner fa-spin"></i> 保存中...');
+      let shouldClose = false;
+      try {
+        let rawData = cachedRawData || getTableData() || loadSnapshot();
+        if (rawData && rawData[tableKey]) {
+          const currentRow = rawData[tableKey]?.content?.[rowIndex + 1];
+          if (!currentRow) {
+            shouldClose = true;
+            return;
           }
-        });
-        if (hasChanges) {
-          try {
-            // 使用 saveRowInstantly 执行即时保存 + 单行快照更新
+          const nextRow = [...currentRow];
+          let hasChanges = false;
+          dialog.find('textarea').each(function () {
+            const colIdx = parseInt($(this).data('col'));
+            const newVal = String($(this).val() ?? '').replace(/\r\n/g, '\n');
+            const oldVal = String(nextRow[colIdx] ?? '').replace(/\r\n/g, '\n');
+            if (oldVal !== newVal) {
+              hasChanges = true;
+              nextRow[colIdx] = newVal;
+            }
+          });
+          if (hasChanges) {
+            // 使用 saveRowInstantly 执行即时保存 + 单行快照更新（由本弹窗统一触发一次渲染）
             await saveRowInstantly(tableKey, rowIndex, nextRow, {
               tableName,
               headers,
               currentRow,
               sourceData: rawData,
               sheet: rawData?.[tableKey],
+              skipNotify: true,
             });
             renderInterface();
             options?.onSaved?.();
-          } catch (e) {
-            console.error('[DICE]ACU 保存失败:', e);
-            // 保存失败时不关闭对话框，让用户重试
-            return;
           }
         }
+        shouldClose = true;
+      } catch (e) {
+        console.error('[DICE]ACU 保存失败:', e);
+        // 保存失败时不关闭对话框，让用户重试
+      } finally {
+        isSubmitting = false;
+        if (shouldClose) {
+          closeDialog();
+        } else {
+          $saveBtn.prop('disabled', false).html(originalSaveBtnHtml);
+        }
       }
-      closeDialog();
     });
     // 点击遮罩层关闭
     setupOverlayClose(dialog, 'acu-edit-overlay', closeDialog);
@@ -37136,6 +37548,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
 
   interface DiceConfigBackupTableTemplateApi {
     getTableTemplate?: () => unknown;
+    isTableFillInProgress?: () => boolean;
     importTemplateFromData?: (template: unknown, options?: { scope?: string }) => Promise<unknown> | unknown;
   }
 
@@ -38665,10 +39078,21 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       return warnings;
     }
     try {
+      if (typeof api.isTableFillInProgress === 'function' && api.isTableFillInProgress()) {
+        warnings.push('当前数据库表格模板: 数据库正在执行填表任务，已跳过模板回滚，请等待填表完成后手动核对模板。');
+        warnings.forEach(warning => console.warn('[DICE]配置备份回滚数据库表格模板提示:', warning));
+        return warnings;
+      }
       const result = await Promise.resolve(api.importTemplateFromData(cloneDiceConfigBackupValue(template), { scope: 'chat' }));
       if (isDiceConfigBackupRecord(result) && result.success === false) {
         const message = typeof result.message === 'string' ? result.message : '未知错误';
         warnings.push(`当前数据库表格模板: 回滚失败：${message}`);
+      } else if (isDiceConfigBackupRecord(result)) {
+        const runtimeWarning =
+          (typeof result.postCommitWarning === 'string' && result.postCommitWarning) ||
+          (typeof result.warning === 'string' && result.warning) ||
+          (result.runtimeReady === false ? '模板已回滚保存，但数据库运行时尚未就绪。' : '');
+        if (runtimeWarning) warnings.push(`当前数据库表格模板: ${runtimeWarning}`);
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -38758,6 +39182,9 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     if (!api || typeof api.importTemplateFromData !== 'function') {
       throw new Error('数据库模板导入 API 不可用，无法恢复表格模板。');
     }
+    if (typeof api.isTableFillInProgress === 'function' && api.isTableFillInProgress()) {
+      throw new Error('当前数据库正在执行填表任务，请等待填表完成后再导入表格模板。');
+    }
 
     const template = cloneDiceConfigBackupValue(templateValue);
     onImportAttempt?.();
@@ -38765,6 +39192,15 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     if (isDiceConfigBackupRecord(result) && result.success === false) {
       const message = typeof result.message === 'string' ? result.message : '数据库模板导入失败';
       throw new Error(message);
+    }
+    if (isDiceConfigBackupRecord(result)) {
+      const runtimeWarning =
+        (typeof result.postCommitWarning === 'string' && result.postCommitWarning) ||
+        (typeof result.warning === 'string' && result.warning) ||
+        (result.runtimeReady === false ? '模板已导入保存，但数据库运行时尚未就绪。' : '');
+      if (runtimeWarning) {
+        stats.warnings.push(`当前数据库表格模板: ${runtimeWarning}`);
+      }
     }
     console.info('[DICE]配置备份已调用数据库本体 API 导入表格模板:', result);
     stats.added += 1;
@@ -38821,6 +39257,8 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     options: { closeSettings?: boolean } = {},
   ): void => {
     _configCache = null;
+    invalidateGachaStateMemoryCache();
+    Store.invalidate();
     PresetManager.clearCache();
     ValidationRuleManager.clearCache();
     RegexPresetManager.clearCache();
@@ -39004,6 +39442,8 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
           rollbackWarnings.push(`${key} 回滚失败：${message}`);
         }
       });
+      invalidateGachaStateMemoryCache();
+      Store.invalidate();
       rollbackWarnings.push(
         ...(await restoreDiceConfigBackupGachaCatalogSnapshot(gachaCatalogRollbackSnapshot)),
         ...(tableTemplateResourceImportAttempted
@@ -40877,8 +41317,86 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     return changesCount;
   };
 
-  const generateDiffMap = currentData => {
-    const lastData = loadSnapshot();
+  const computeDiffSummary = (
+    snapshot: unknown,
+    currentData: unknown,
+  ): { diffSet: Set<string>; changesCount: number } => {
+    const diffSet = new Set<string>();
+    const rawRecord = asDiffRecord(currentData);
+    const snapshotRecord = asDiffRecord(snapshot);
+    if (!rawRecord || !snapshotRecord) return { diffSet, changesCount: 0 };
+
+    let changesCount = 0;
+    const matchedSnapshotKeys = new Set<string>();
+
+    for (const sheetId in rawRecord) {
+      if (!sheetId.startsWith('sheet_')) continue;
+      const newSheet = rawRecord[sheetId];
+      if (!isDiffSheet(newSheet)) continue;
+
+      const tableName = newSheet.name;
+      const snapshotEntry = findDiffSnapshotEntry(snapshotRecord, sheetId, newSheet);
+      const oldSheet = snapshotEntry?.sheet;
+      if (snapshotEntry) matchedSnapshotKeys.add(snapshotEntry.key);
+
+      if (!oldSheet?.content) {
+        changesCount++;
+        if (tableName && newSheet.content) {
+          newSheet.content.forEach((_row, rIdx) => {
+            if (rIdx > 0) diffSet.add(`${tableName}-row-${rIdx - 1}`);
+          });
+        }
+        continue;
+      }
+
+      const headers = getDiffHeaders(newSheet);
+      const oldHeaders = getDiffHeaders(oldSheet);
+      const headersChanged = JSON.stringify(headers) !== JSON.stringify(oldHeaders);
+      const newRows = getDiffRows(newSheet);
+      const oldRows = getDiffRows(oldSheet);
+      const matcher = createDiffRowMatcher(oldHeaders, oldRows, headers, newRows);
+
+      if (headersChanged) {
+        changesCount++;
+      }
+
+      newRows.forEach((row, rIdx) => {
+        const matched = takeDiffRowMatch(matcher, headers, row, rIdx);
+        if (!matched) {
+          if (tableName) diffSet.add(`${tableName}-row-${rIdx}`);
+          if (!headersChanged) changesCount++;
+          return;
+        }
+        let rowHasChange = false;
+        headers.forEach((_header, cIdx) => {
+          if (cIdx === 0) return;
+          if (!areDiffCellsEqual(row[cIdx], matched.row[cIdx])) {
+            rowHasChange = true;
+            if (tableName) diffSet.add(`${tableName}-${rIdx}-${cIdx}`);
+          }
+        });
+        if (!headersChanged && rowHasChange) changesCount++;
+      });
+
+      if (!headersChanged) {
+        changesCount += oldRows.filter((_, rowIndex) => !matcher.usedIndices.has(rowIndex)).length;
+      }
+    }
+
+    for (const sheetId in snapshotRecord) {
+      if (sheetId.startsWith('sheet_') && !matchedSnapshotKeys.has(sheetId)) changesCount++;
+    }
+
+    return { diffSet, changesCount };
+  };
+
+  const generateDiffMap = (currentData, snapshotOverride?: unknown) => {
+    const lastData =
+      snapshotOverride !== undefined
+        ? snapshotOverride
+        : typeof peekSnapshot === 'function'
+          ? peekSnapshot()
+          : loadSnapshot();
     const diffSet = new Set();
     if (!lastData || !currentData) return diffSet;
 
@@ -40928,33 +41446,46 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
 
   const applyConfigStyles = config => {
     const targetDocument = getTavernHostDocument();
-    const fontVal = FONTS.find(f => f.id === config.fontFamily)?.val || FONTS[0].val;
+    const fontEntry = FONTS.find(f => f.id === config.fontFamily) || FONTS[0];
+    const fontVal = fontEntry.val;
+    const fontId = fontEntry.id;
 
-    // [优化] 只有字体 ID 变化时才重写 Style 标签，避免闪烁
+    // [优化] 只有字体 ID 变化时才更新字体样式与按需加载的外部字体 CSS 链接
     const styleTag = targetDocument.getElementById('acu-dynamic-font');
     const currentFontId = styleTag?.getAttribute('data-font-id');
 
-    if (currentFontId !== config.fontFamily) {
+    if (currentFontId !== fontId) {
+      const existingLink = targetDocument.getElementById('acu-dynamic-font-link') as HTMLLinkElement | null;
+      if (targetDocument !== document) {
+        document.getElementById('acu-dynamic-font-link')?.remove();
+      }
+      if (fontEntry.cssUrl) {
+        if (existingLink) {
+          if (existingLink.href !== fontEntry.cssUrl) {
+            existingLink.href = fontEntry.cssUrl;
+          }
+          existingLink.setAttribute('data-font-id', fontId);
+        } else {
+          const linkEl = targetDocument.createElement('link');
+          linkEl.id = 'acu-dynamic-font-link';
+          linkEl.rel = 'stylesheet';
+          linkEl.href = fontEntry.cssUrl;
+          linkEl.setAttribute('data-font-id', fontId);
+          targetDocument.head.appendChild(linkEl);
+        }
+      } else {
+        // 系统默认字体不发起任何外部字体请求
+        existingLink?.remove();
+      }
+
       styleTag?.remove();
       if (targetDocument !== document) {
         document.getElementById('acu-dynamic-font')?.remove();
       }
-      const fontImport = `
-                @import url("https://fontsapi.zeoseven.com/3/main/result.css");
-                @import url("https://fontsapi.zeoseven.com/442/main/result.css");
-                @import url("https://fontsapi.zeoseven.com/256/main/result.css");
-                @import url("https://fontsapi.zeoseven.com/482/main/result.css");
-                @import url("https://fontsapi.zeoseven.com/446/main/result.css");
-                @import url("https://fontsapi.zeoseven.com/570/main/result.css");
-                @import url("https://fontsapi.zeoseven.com/292/main/result.css");
-                @import url("https://fontsapi.zeoseven.com/69/main/result.css");
-                @import url("https://fontsapi.zeoseven.com/7/main/result.css");
-            `;
       const dynamicStyle = targetDocument.createElement('style');
       dynamicStyle.id = 'acu-dynamic-font';
-      dynamicStyle.setAttribute('data-font-id', config.fontFamily);
+      dynamicStyle.setAttribute('data-font-id', fontId);
       dynamicStyle.textContent = `
-                    ${fontImport}
                     ${DICE_ROOT_SELECTOR},
                     ${DICE_ROOT_SELECTOR} *:not(i[class*="fa-"]):not(i[class*="ti-"]),
                     .acu-edit-overlay,
@@ -41088,27 +41619,31 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
 
   const readRuntimeTableData = (api: unknown): unknown => {
     const record = api as Record<string, unknown> | null | undefined;
-    if (typeof record?.getCurrentData === 'function') {
-      return (record.getCurrentData as () => unknown).call(api);
-    }
-    // 数据库本体当前公开面仍把只读快照暴露在 exportTableAsJson；写入保存必须走下方 CRUD。
+    // 数据库本体公开面把只读快照暴露在 exportTableAsJson；写入保存必须走下方 CRUD。
     if (typeof record?.exportTableAsJson === 'function') {
       return (record.exportTableAsJson as () => unknown).call(api);
     }
     return null;
   };
 
-  const readRuntimeTableDataReference = (api: unknown): unknown => {
-    const record = api as Record<string, unknown> | null | undefined;
-    if (typeof record?.exportTableAsJson === 'function') {
-      return (record.exportTableAsJson as () => unknown).call(api);
-    }
-    return readRuntimeTableData(api);
-  };
+  const readRuntimeTableDataReference = (api: unknown): unknown => readRuntimeTableData(api);
 
   const hasRuntimeTableReadApi = (api: unknown): boolean => {
     const record = api as Record<string, unknown> | null | undefined;
-    return typeof record?.getCurrentData === 'function' || typeof record?.exportTableAsJson === 'function';
+    return typeof record?.exportTableAsJson === 'function';
+  };
+
+  let lastZeroLayerNotReadyToastAt = 0;
+  const isZeroLayerNotReadyError = (error: unknown): boolean => {
+    if (!error || typeof error !== 'object') return false;
+    const record = error as { name?: unknown; message?: unknown; code?: unknown };
+    const name = String(record.name || '');
+    const message = String(record.message || '');
+    return (
+      name === 'ZeroLayerError_ACU' ||
+      message.includes('表格首基线尚未确认') ||
+      message.includes('禁止回退普通存储')
+    );
   };
 
   const getTableData = (options?: RuntimeTableReadOptions) => {
@@ -41125,6 +41660,16 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       }
       return data;
     } catch (e) {
+      if (isZeroLayerNotReadyError(e)) {
+        const detail = getRuntimeErrorMessage(e);
+        console.warn('[DICE]零层接管首基线尚未就绪，暂无法读取表格数据:', detail);
+        const now = Date.now();
+        if (!options?.silent && window.toastr && now - lastZeroLayerNotReadyToastAt > 15000) {
+          lastZeroLayerNotReadyToastAt = now;
+          window.toastr.info('当前聊天处于零层接管状态，表格首基线尚未确认，请完成首轮确认后再刷新查看。', '零层状态提示');
+        }
+        return null;
+      }
       console.error('[DICE]获取表格数据失败:', e);
       return null;
     }
@@ -41175,28 +41720,25 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     return Object.keys(value as Record<string, unknown>).some(key => key.startsWith('sheet_'));
   };
 
-  const hasDbPayload = (msg: DbChatMessage): boolean => {
-    if (hasSheetKeys(msg.TavernDB_ACU_IndependentData)) return true;
-    if (hasSheetKeys(msg.TavernDB_ACU_Data)) return true;
-    if (hasSheetKeys(msg.TavernDB_ACU_SummaryData)) return true;
-    const isolated = parseIsolatedData(msg.TavernDB_ACU_IsolatedData);
+  const hasV2StorageFrameInIsolatedData = (isolated: Record<string, unknown> | null): boolean => {
     if (!isolated) return false;
     return Object.values(isolated).some(tagData => {
       if (!tagData || typeof tagData !== 'object') return false;
-      const data = (tagData as Record<string, unknown>).independentData;
-      return hasSheetKeys(data);
+      const record = tagData as Record<string, unknown>;
+      return (
+        (record.storageFrame !== null && typeof record.storageFrame === 'object') ||
+        Number(record._acu_storage_version) >= 2
+      );
     });
   };
 
-  const findLatestDbMessageIndex = (includeUser = false): number => {
+  const chatHasV2StorageFrame = (): boolean => {
     const chat = getDbChatMessages();
-    if (!chat) return -1;
-    for (let i = chat.length - 1; i >= 0; i--) {
-      const msg = chat[i];
-      if (!includeUser && msg?.is_user) continue;
-      if (hasDbPayload(msg)) return i;
-    }
-    return -1;
+    if (!chat) return false;
+    return chat.some(msg => {
+      if (!msg || typeof msg !== 'object') return false;
+      return hasV2StorageFrameInIsolatedData(parseIsolatedData(msg.TavernDB_ACU_IsolatedData));
+    });
   };
 
   const resolveIsolationKey = (msg: DbChatMessage, isolated: Record<string, unknown> | null): string | null => {
@@ -41212,80 +41754,6 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     return null;
   };
 
-  const relocateDbPayloadToAnchor = async (anchorIndex: number): Promise<void> => {
-    if (anchorIndex < 0) return;
-    const chat = getDbChatMessages();
-    if (!chat || anchorIndex >= chat.length) return;
-    const latestIndex = findLatestDbMessageIndex(true);
-    if (latestIndex < 0 || latestIndex === anchorIndex) return;
-
-    const source = chat[latestIndex];
-    const target = chat[anchorIndex];
-    if (!source || !target) return;
-    if (target.is_user && !hasDbPayload(target)) return;
-
-    let moved = false;
-
-    const sourceIsolated = parseIsolatedData(source.TavernDB_ACU_IsolatedData);
-    if (sourceIsolated) {
-      const targetIsolated = parseIsolatedData(target.TavernDB_ACU_IsolatedData) || {};
-      const isolationKey = resolveIsolationKey(source, sourceIsolated);
-      if (isolationKey !== null) {
-        if (Object.prototype.hasOwnProperty.call(sourceIsolated, isolationKey)) {
-          targetIsolated[isolationKey] = sourceIsolated[isolationKey];
-          const nextSource = { ...sourceIsolated };
-          delete nextSource[isolationKey];
-          if (Object.keys(nextSource).length > 0) {
-            source.TavernDB_ACU_IsolatedData = nextSource;
-          } else {
-            delete source.TavernDB_ACU_IsolatedData;
-          }
-          target.TavernDB_ACU_IsolatedData = targetIsolated;
-          moved = true;
-        }
-      } else {
-        target.TavernDB_ACU_IsolatedData = sourceIsolated;
-        delete source.TavernDB_ACU_IsolatedData;
-        moved = true;
-      }
-    }
-
-    if (source.TavernDB_ACU_Identity !== undefined) {
-      target.TavernDB_ACU_Identity = source.TavernDB_ACU_Identity;
-      delete source.TavernDB_ACU_Identity;
-      moved = true;
-    }
-    if (source.TavernDB_ACU_IndependentData !== undefined) {
-      target.TavernDB_ACU_IndependentData = source.TavernDB_ACU_IndependentData;
-      delete source.TavernDB_ACU_IndependentData;
-      moved = true;
-    }
-    if (source.TavernDB_ACU_ModifiedKeys !== undefined) {
-      target.TavernDB_ACU_ModifiedKeys = source.TavernDB_ACU_ModifiedKeys;
-      delete source.TavernDB_ACU_ModifiedKeys;
-      moved = true;
-    }
-    if (source.TavernDB_ACU_UpdateGroupKeys !== undefined) {
-      target.TavernDB_ACU_UpdateGroupKeys = source.TavernDB_ACU_UpdateGroupKeys;
-      delete source.TavernDB_ACU_UpdateGroupKeys;
-      moved = true;
-    }
-    if (source.TavernDB_ACU_Data !== undefined) {
-      target.TavernDB_ACU_Data = source.TavernDB_ACU_Data;
-      delete source.TavernDB_ACU_Data;
-      moved = true;
-    }
-    if (source.TavernDB_ACU_SummaryData !== undefined) {
-      target.TavernDB_ACU_SummaryData = source.TavernDB_ACU_SummaryData;
-      delete source.TavernDB_ACU_SummaryData;
-      moved = true;
-    }
-
-    if (moved) {
-      await triggerSlash('savechat');
-    }
-  };
-
   const normalizeSheetKeys = (keys?: string[]): string[] | null => {
     if (!Array.isArray(keys)) return null;
     return Array.from(new Set(keys.map(key => String(key || '').trim()).filter(key => key.startsWith('sheet_'))));
@@ -41299,30 +41767,47 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     colIdentifier: string | number;
     value: unknown;
     skipNotify?: boolean;
+    skipRefresh?: boolean;
     skipChatSave?: boolean;
+    awaitFrontendReadback?: boolean;
+  };
+
+  type RuntimeCrudUpdateRowPayload = {
+    tableName: string;
+    rowIndex: number;
+    data: RuntimeCrudRowData;
+    skipNotify?: boolean;
+    skipRefresh?: boolean;
+    skipChatSave?: boolean;
+    awaitFrontendReadback?: boolean;
   };
 
   type RuntimeCrudInsertRowPayload = {
     tableName: string;
     data: RuntimeCrudRowData;
     skipNotify?: boolean;
+    skipRefresh?: boolean;
     skipChatSave?: boolean;
+    awaitFrontendReadback?: boolean;
   };
 
   type RuntimeCrudDeleteRowPayload = {
     tableName: string;
     rowIndex: number;
     skipNotify?: boolean;
+    skipRefresh?: boolean;
     skipChatSave?: boolean;
+    awaitFrontendReadback?: boolean;
   };
 
   type RuntimeCrudWriteApi = {
     updateCell: (payload: RuntimeCrudCellUpdatePayload) => Promise<unknown> | unknown;
+    updateRow?: (payload: RuntimeCrudUpdateRowPayload) => Promise<unknown> | unknown;
     insertRow: (payload: RuntimeCrudInsertRowPayload) => Promise<unknown> | unknown;
     deleteRow: (payload: RuntimeCrudDeleteRowPayload) => Promise<unknown> | unknown;
-    getCurrentData?: () => unknown;
     exportTableAsJson?: () => unknown;
-    refreshDataAndWorldbook?: () => Promise<unknown> | unknown;
+    getTableLockState?: (sheetKey: string) => { rows?: number[]; cols?: number[]; cells?: string[] } | null;
+    refreshDataAndWorldbook?: (options?: { awaitFrontendReadback?: boolean }) => Promise<unknown> | unknown;
     _notifyTableUpdate?: () => void;
   };
 
@@ -41331,7 +41816,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     const apiRecord = api as Record<string, unknown> | null | undefined;
     const requiredMethods = ['updateCell', 'insertRow', 'deleteRow'] as const;
     const missing = requiredMethods.filter(method => typeof apiRecord?.[method] !== 'function');
-    if (!hasRuntimeTableReadApi(api)) missing.push('getCurrentData/exportTableAsJson');
+    if (!hasRuntimeTableReadApi(api)) missing.push('exportTableAsJson');
     if (missing.length > 0) {
       throw new Error(`数据库本体版本过低，缺少新版表格 CRUD API：${missing.join(', ')}。请升级数据库本体后再保存。`);
     }
@@ -41615,8 +42100,10 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     return normalizeDiffText(decodeCrudSqlIdentifier(match?.[1], match?.[2], match?.[3], match?.[4]));
   };
 
-  const getCrudTableIdentifier = (sheet: unknown, fallbackName: string): string =>
-    getCrudSqlTableName(sheet) || normalizeDiffText(fallbackName);
+  const getCrudTableIdentifier = (sheet: unknown, fallbackName: string): string => {
+    const sheetRecord = asDiffRecord(sheet);
+    return normalizeDiffText(sheetRecord?.name) || normalizeDiffText(fallbackName) || getCrudSqlTableName(sheet);
+  };
 
   const buildCrudColumnAliasMap = (sheet: unknown): Record<string, string> => {
     const ddl = stripCrudSqlNonStructuralComments(getCrudSheetDdl(sheet));
@@ -41924,13 +42411,15 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     return data;
   };
 
+  const normalizeCrudEditableText = (value: unknown): string => String(value ?? '').replace(/\r\n/g, '\n');
+
   const getCrudChangedColumns = (headers, currentRow, nextRow): Set<number> => {
     const changedColumns = new Set<number>();
     if (!Array.isArray(headers)) return changedColumns;
     headers.forEach((header, colIndex) => {
       if (colIndex === 0) return;
       if (!header) return;
-      if (String(currentRow?.[colIndex] ?? '') !== String(nextRow?.[colIndex] ?? '')) {
+      if (normalizeCrudEditableText(currentRow?.[colIndex]) !== normalizeCrudEditableText(nextRow?.[colIndex])) {
         changedColumns.add(colIndex);
       }
     });
@@ -42061,6 +42550,10 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     colIndex: number,
     value: unknown,
   ): Promise<{ messageIndex: number; patchedKeys: string[] } | null> => {
+    if (chatHasV2StorageFrame()) {
+      console.warn('[DICE]ACU 检测到 V2 存储帧，已拒绝直接回写旧版 V1 单元格字段以避免 V1/V2 混合污染');
+      return null;
+    }
     const chat = getDbChatMessages();
     if (!chat) return null;
     for (let index = chat.length - 1; index >= 0; index--) {
@@ -42078,6 +42571,10 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     sheetKey: string,
     desiredSheet: unknown,
   ): Promise<{ messageIndex: number; patchedKeys: string[] } | null> => {
+    if (chatHasV2StorageFrame()) {
+      console.warn('[DICE]ACU 检测到 V2 存储帧，已拒绝直接回写旧版 V1 表格字段以避免 V1/V2 混合污染');
+      return null;
+    }
     const chat = getDbChatMessages();
     if (!chat) return null;
     for (let index = chat.length - 1; index >= 0; index--) {
@@ -42095,8 +42592,18 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     const api = assertRuntimeCrudApi();
     const { dataToSave, sheetKeysToSave } = sanitizeRuntimeTableData(tableData, modifiedSheetKeys, false);
     if (sheetKeysToSave.length === 0) {
-      console.info('[DICE]ACU JSON 楼层保存跳过：没有有效修改表');
+      console.info('[DICE]ACU 正则转换保存跳过：没有有效修改表');
       return dataToSave;
+    }
+
+    try {
+      return await applyRuntimeDataViaCrud(dataToSave, sheetKeysToSave);
+    } catch (crudError) {
+      if (chatHasV2StorageFrame()) {
+        console.error('[DICE]ACU 正则转换通过公开 CRUD 保存失败，且当前为 V2 存储帧已禁止旧版 V1 楼层直写:', crudError);
+        throw crudError;
+      }
+      console.warn('[DICE]ACU 正则转换公开 CRUD 保存失败，旧版 V1 聊天回退至 JSON 楼层写回:', crudError);
     }
 
     const liveData = readRuntimeTableDataReference(api);
@@ -42116,7 +42623,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     }
 
     if (typeof api.refreshDataAndWorldbook === 'function') {
-      await api.refreshDataAndWorldbook();
+      await api.refreshDataAndWorldbook({ awaitFrontendReadback: false });
     } else {
       api._notifyTableUpdate?.();
     }
@@ -42126,6 +42633,10 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
   };
 
   const applyJsonCellFallbackForCrud = async (input: CrudExistingRowPatchInput, colIndex: number): Promise<boolean> => {
+    if (chatHasV2StorageFrame()) {
+      console.warn('[DICE]ACU 检测到 V2 存储帧，已禁止 updateCell 失败后的旧版 V1 JSON 楼层回退写入');
+      return false;
+    }
     const liveData = readRuntimeTableDataReference(input.api);
     const liveEntry =
       findDiffSnapshotEntry(liveData, input.sheetKey || input.tableName, input.sheet) ||
@@ -42267,6 +42778,36 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     rowIndex: number;
     changedColumns?: Set<number>;
     columnAliasMap?: Record<string, string>;
+    skipRefresh?: boolean;
+  };
+
+  const assertCrudWritableNotLocked = (input: CrudExistingRowPatchInput, writableColumns: Set<number>): void => {
+    if (typeof input.api.getTableLockState !== 'function') return;
+    let resolvedSheetKey = normalizeDiffText(input.sheetKey);
+    if (!resolvedSheetKey) {
+      const liveData = readRuntimeTableDataReference(input.api);
+      const liveEntry =
+        findDiffSnapshotEntry(liveData, input.tableName, input.sheet) ||
+        findDiffSnapshotEntry(liveData, input.crudTableName, input.sheet);
+      resolvedSheetKey = liveEntry?.key || '';
+    }
+    if (!resolvedSheetKey) return;
+    const lockState = input.api.getTableLockState(resolvedSheetKey);
+    if (!lockState) return;
+    if (lockState.rows?.includes(input.rowIndex)) {
+      throw new Error(`表 "${input.tableName}" 第 ${input.rowIndex + 1} 行已被整行锁定，请先解锁后再保存。`);
+    }
+    for (const colIndex of Array.from(writableColumns).sort((left, right) => left - right)) {
+      const dbColIndex = colIndex - 1;
+      if (dbColIndex < 0) continue;
+      const headerName = String(input.headers[colIndex] || `#${colIndex + 1}`).trim();
+      if (lockState.cols?.includes(dbColIndex)) {
+        throw new Error(`表 "${input.tableName}" 的列「${headerName}」已被列锁锁定，请先在数据库中解锁该列后再保存。`);
+      }
+      if (lockState.cells?.includes(`${input.rowIndex}:${dbColIndex}`)) {
+        throw new Error(`表 "${input.tableName}" 第 ${input.rowIndex + 1} 行的「${headerName}」已被锁定，请先解锁该单元格后再保存。`);
+      }
+    }
   };
 
   const applyExistingRowCellPatchesViaCrud = async (input: CrudExistingRowPatchInput): Promise<Set<number>> => {
@@ -42297,8 +42838,105 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       writableColumns,
       columnAliasMap,
     );
+    assertCrudWritableNotLocked(input, writableColumns);
 
-    for (const colIndex of Array.from(writableColumns).sort((left, right) => left - right)) {
+    const sortedColumns = Array.from(writableColumns).sort((left, right) => left - right);
+
+    // 优先使用新版单行多列 updateRow 一次原子提交，避免逐列循环触发 K 次存盘与世界书重建
+    if (typeof input.api.updateRow === 'function') {
+      const rowIdPreparation = prepareCrudRowIdForUpdateCell(input, sortedColumns[0]);
+      const enumConstraints = buildCrudEnumConstraintMap(input.sheet);
+      const rowPatchData = buildRowDataForCrud(
+        input.headers,
+        input.nextRow,
+        writableColumns,
+        input.sheet,
+        columnAliasMap,
+        enumConstraints,
+      );
+      let result: unknown;
+      try {
+        result = await input.api.updateRow({
+          tableName: input.crudTableName,
+          rowIndex: input.rowIndex + 1,
+          data: rowPatchData,
+          skipNotify: true,
+          ...(input.skipRefresh ? { skipRefresh: true } : {}),
+          awaitFrontendReadback: false,
+        });
+      } catch (error) {
+        restoreCrudRowIdPreparation(rowIdPreparation);
+        throw error;
+      }
+
+      if (result !== false && result !== -1) {
+        return writableColumns;
+      }
+
+      restoreCrudRowIdPreparation(rowIdPreparation);
+      assertCrudEnumConstraints(
+        input.tableName,
+        input.headers,
+        input.nextRow,
+        input.sheet,
+        input.rowIndex,
+        undefined,
+        columnAliasMap,
+      );
+      assertCrudLengthConstraints(
+        input.tableName,
+        input.headers,
+        input.nextRow,
+        input.sheet,
+        input.rowIndex,
+        undefined,
+        columnAliasMap,
+      );
+      assertCrudRequiredCellValues(
+        input.tableName,
+        input.headers,
+        input.nextRow,
+        input.sheet,
+        input.rowIndex,
+        columnAliasMap,
+      );
+      assertCrudJsonFallbackAllowed(input.tableName, input.sheet);
+
+      if (rowIdPreparation && !chatHasV2StorageFrame()) {
+        let allFallbackSucceeded = true;
+        for (const colIndex of sortedColumns) {
+          if (!(await applyJsonCellFallbackForCrud(input, colIndex))) {
+            allFallbackSucceeded = false;
+            break;
+          }
+        }
+        if (allFallbackSucceeded) return writableColumns;
+      }
+
+      const colLabels = sortedColumns
+        .map(colIndex => String(input.headers[colIndex] || `#${colIndex + 1}`).trim())
+        .join('、');
+      console.warn('[DICE]ACU updateRow failed after row_id preparation:', {
+        tableName: input.tableName,
+        crudTableName: input.crudTableName,
+        rowIndex: input.rowIndex + 1,
+        columns: colLabels,
+        preparedRowId: rowIdPreparation?.rowId,
+        preparedRowIdSource: rowIdPreparation?.source || '',
+      });
+      const rowIdDetail = rowIdPreparation
+        ? `；已按 ${rowIdPreparation.source} 补齐 row_id=${String(rowIdPreparation.rowId)} 后数据库仍拒绝更新，通常表示该行没有成功载入 SQLite（例如同一行其它 NOT NULL/CHECK 字段仍不满足）`
+        : '';
+      throw new Error(
+        `更新 "${input.tableName}" 第 ${input.rowIndex + 1} 行失败（列：${colLabels}）${rowIdDetail}`,
+      );
+    }
+
+    // 兼容旧版数据库（无 updateRow）：前 K-1 列传 skipRefresh: true，仅末列或由上层批末统一刷新（绝不传 skipChatSave: true）
+    for (let idx = 0; idx < sortedColumns.length; idx++) {
+      const colIndex = sortedColumns[idx];
+      const isLastCol = idx === sortedColumns.length - 1;
+      const shouldSkipRefresh = input.skipRefresh === true || !isLastCol;
       const headerName = String(input.headers[colIndex] || '').trim();
       const rowIdPreparation = prepareCrudRowIdForUpdateCell(input, colIndex);
       let result: unknown;
@@ -42315,6 +42953,8 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
             columnAliasMap,
           ),
           skipNotify: true,
+          ...(shouldSkipRefresh ? { skipRefresh: true } : {}),
+          awaitFrontendReadback: false,
         });
       } catch (error) {
         restoreCrudRowIdPreparation(rowIdPreparation);
@@ -42410,7 +43050,13 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     desiredSheet: unknown,
   ): { key: string; sheet: DiffSheet } | null => findDiffSnapshotEntry(latestData, sheetKey, desiredSheet);
 
-  const applySheetDataViaCrud = async (api, sheetKey: string, desiredSheet, latestSheet) => {
+  const applySheetDataViaCrud = async (
+    api: RuntimeCrudWriteApi,
+    sheetKey: string,
+    desiredSheet,
+    latestSheet,
+    options?: { deferRefresh?: boolean; onMutated?: () => void },
+  ): Promise<boolean> => {
     if (!desiredSheet?.name || !Array.isArray(desiredSheet?.content)) {
       throw new Error(`修改表不存在或格式非法：${sheetKey}`);
     }
@@ -42427,6 +43073,12 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     const desiredRows = getSheetRows(desiredSheet);
     const oldRows = getSheetRows(latestSheet);
     const columnAliasMap = buildCrudColumnAliasMap(desiredSheet);
+    const deferRefresh = options?.deferRefresh === true;
+    let didMutate = false;
+    const markMutated = () => {
+      didMutate = true;
+      options?.onMutated?.();
+    };
     assertCrudRequiredColumnsRepresented(tableName, headers, desiredSheet);
 
     if (desiredRows.length > oldRows.length) {
@@ -42440,9 +43092,16 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         throw new Error(`表 "${tableName}" 的行删除无法安全定位，已取消快捷保存。`);
       }
       for (const rowIndex of deleteIndices.sort((left, right) => right - left)) {
-        const result = await api.deleteRow({ tableName: crudTableName, rowIndex: rowIndex + 1, skipNotify: true });
+        const result = await api.deleteRow({
+          tableName: crudTableName,
+          rowIndex: rowIndex + 1,
+          skipNotify: true,
+          ...(deferRefresh ? { skipRefresh: true } : {}),
+          awaitFrontendReadback: false,
+        });
         if (result === false) throw new Error(`删除 "${tableName}" 第 ${rowIndex + 1} 行失败`);
         workingRows.splice(rowIndex, 1);
+        markMutated();
       }
     }
 
@@ -42468,11 +43127,18 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
           columnAliasMap,
         );
         const rowData = buildRowDataForCrud(headers, desiredRows[index], undefined, desiredSheet, columnAliasMap);
-        const result = await api.insertRow({ tableName: crudTableName, data: rowData, skipNotify: true });
+        const result = await api.insertRow({
+          tableName: crudTableName,
+          data: rowData,
+          skipNotify: true,
+          ...(deferRefresh ? { skipRefresh: true } : {}),
+          awaitFrontendReadback: false,
+        });
         if (result === false || result === -1) {
           throw new Error(`向 "${tableName}" 追加新行失败：数据库拒绝写入，请检查表结构、必填列和枚举约束。`);
         }
         workingRows.push([...desiredRows[index]]);
+        markMutated();
       }
     }
 
@@ -42482,7 +43148,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       if (sameRow(currentRow, desiredRow)) continue;
 
       const changedColumns = getCrudChangedColumns(headers, currentRow, desiredRow);
-      await applyExistingRowCellPatchesViaCrud({
+      const applied = await applyExistingRowCellPatchesViaCrud({
         api,
         sheetKey,
         tableName,
@@ -42494,9 +43160,13 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         rowIndex,
         changedColumns,
         columnAliasMap,
+        skipRefresh: deferRefresh,
       });
+      if (applied.size > 0) markMutated();
       workingRows[rowIndex] = [...desiredRow];
     }
+
+    return didMutate;
   };
 
   const sanitizeRuntimeTableData = (tableData, modifiedSheetKeys?: string[], commitDeletes = false) => {
@@ -42562,15 +43232,43 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       }
     }
 
-    for (const sheetKey of sheetKeysToSave) {
-      const desiredSheet = dataToSave[sheetKey];
-      const latestEntry = findRuntimeSheetEntryForCrud(latestData, sheetKey, desiredSheet);
-      await applySheetDataViaCrud(api, latestEntry?.key || sheetKey, desiredSheet, latestEntry?.sheet);
+    const canDeferRefresh = typeof api.refreshDataAndWorldbook === 'function';
+    let didMutate = false;
+    let batchError: unknown = null;
+    try {
+      for (const sheetKey of sheetKeysToSave) {
+        const desiredSheet = dataToSave[sheetKey];
+        const latestEntry = findRuntimeSheetEntryForCrud(latestData, sheetKey, desiredSheet);
+        const mutated = await applySheetDataViaCrud(api, latestEntry?.key || sheetKey, desiredSheet, latestEntry?.sheet, {
+          deferRefresh: canDeferRefresh,
+          onMutated: () => {
+            didMutate = true;
+          },
+        });
+        if (mutated) didMutate = true;
+      }
+    } catch (error) {
+      batchError = error;
+      throw error;
+    } finally {
+      if (didMutate && canDeferRefresh) {
+        if (batchError) {
+          try {
+            await api.refreshDataAndWorldbook!({ awaitFrontendReadback: false });
+          } catch (refreshError) {
+            console.warn('[DICE]ACU 批写中途失败后兜底刷新世界书失败:', refreshError);
+          }
+        } else {
+          await api.refreshDataAndWorldbook!({ awaitFrontendReadback: false });
+        }
+      }
     }
 
     const refreshedData = getTableData({ silent: true }) || dataToSave;
     cachedRawData = refreshedData;
-    api._notifyTableUpdate?.();
+    if (didMutate && !canDeferRefresh) {
+      api._notifyTableUpdate?.();
+    }
     return refreshedData;
   };
 
@@ -42726,12 +43424,19 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     return null;
   };
 
-  const updateRuntimeDataCacheAfterCrud = (api, fallbackData: unknown, tableKey: string) => {
+  const updateRuntimeDataCacheAfterCrud = (
+    api: RuntimeCrudWriteApi,
+    fallbackData: unknown,
+    tableKey: string,
+    options?: { skipNotify?: boolean },
+  ) => {
     const latestData = getTableData({ silent: true });
     const refreshedEntry = findRuntimeSheetEntryForMutation(latestData, tableKey);
     const fallbackEntry = findRuntimeSheetEntryForMutation(fallbackData, tableKey);
     cachedRawData = !fallbackEntry?.sheet || refreshedEntry?.sheet ? latestData || fallbackData : fallbackData;
-    api._notifyTableUpdate?.();
+    if (!options?.skipNotify) {
+      api._notifyTableUpdate?.();
+    }
     return cachedRawData;
   };
 
@@ -42744,6 +43449,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     currentRow?: unknown[];
     sourceData?: unknown;
     sheet?: DiffSheet;
+    skipNotify?: boolean;
   };
 
   const saveRowInstantly = async (
@@ -42781,7 +43487,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         const changedColumns = getCrudChangedColumns(headers, currentRow, nextRow);
         const appliedColumns = await applyExistingRowCellPatchesViaCrud({
           api,
-          sheetKey: tableKey,
+          sheetKey: entry?.key || tableKey,
           tableName,
           crudTableName,
           headers,
@@ -42802,10 +43508,14 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
           if (fallbackEntry?.sheet?.content?.[rowIndex + 1]) {
             fallbackEntry.sheet.content[rowIndex + 1] = [...nextRow];
           }
-          updateRuntimeDataCacheAfterCrud(api, fallbackData, entry?.key || tableKey);
+          updateRuntimeDataCacheAfterCrud(api, fallbackData, entry?.key || tableKey, {
+            skipNotify: context?.skipNotify === true,
+          });
         } else {
           cachedRawData = getTableData({ silent: true }) || cachedRawData;
-          api._notifyTableUpdate?.();
+          if (!context?.skipNotify) {
+            api._notifyTableUpdate?.();
+          }
         }
 
         const snapshot = loadSnapshot();
@@ -42858,7 +43568,12 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         columnAliasMap,
       );
       const rowData = buildRowDataForCrud(headers, nextRow, undefined, entry.sheet, columnAliasMap);
-      const result = await api.insertRow({ tableName: crudTableName, data: rowData, skipNotify: true });
+      const result = await api.insertRow({
+        tableName: crudTableName,
+        data: rowData,
+        skipNotify: true,
+        awaitFrontendReadback: false,
+      });
       if (result === false || result === -1) {
         throw new Error(`向 "${tableName}" 追加新行失败：数据库拒绝写入，请检查表结构、必填列和枚举约束。`);
       }
@@ -42868,7 +43583,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         findRuntimeSheetEntryForMutation(fallbackData, entry.key) ||
         findRuntimeSheetEntryForMutation(fallbackData, tableKey);
       if (fallbackEntry?.sheet?.content) fallbackEntry.sheet.content.push([...nextRow]);
-      updateRuntimeDataCacheAfterCrud(api, fallbackData, entry.key || tableKey);
+      updateRuntimeDataCacheAfterCrud(api, fallbackData, entry.key || tableKey, { skipNotify: true });
     });
   };
 
@@ -42884,7 +43599,12 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
 
       const tableName = entry.sheet.name;
       const crudTableName = getCrudTableIdentifier(entry.sheet, tableName);
-      const result = await api.deleteRow({ tableName: crudTableName, rowIndex: rowIndex + 1, skipNotify: true });
+      const result = await api.deleteRow({
+        tableName: crudTableName,
+        rowIndex: rowIndex + 1,
+        skipNotify: true,
+        awaitFrontendReadback: false,
+      });
       if (result === false || result === -1) throw new Error(`删除 "${tableName}" 第 ${rowIndex + 1} 行失败`);
 
       const fallbackData = cloneRuntimeDataValue(sourceData);
@@ -42892,7 +43612,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         findRuntimeSheetEntryForMutation(fallbackData, entry.key) ||
         findRuntimeSheetEntryForMutation(fallbackData, tableKey);
       if (fallbackEntry?.sheet?.content?.[rowIndex + 1]) fallbackEntry.sheet.content.splice(rowIndex + 1, 1);
-      updateRuntimeDataCacheAfterCrud(api, fallbackData, entry.key || tableKey);
+      updateRuntimeDataCacheAfterCrud(api, fallbackData, entry.key || tableKey, { skipNotify: true });
     });
   };
 
@@ -48486,26 +49206,45 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       URL.revokeObjectURL(url);
     });
 
+    let refreshInterval: ReturnType<typeof setInterval> | null = null;
+    let lastRenderedLogCount = -1;
+    let lastRenderedLogTail = null;
+    const stopRefreshInterval = () => {
+      if (refreshInterval !== null) {
+        clearInterval(refreshInterval);
+        refreshInterval = null;
+      }
+      $(window).off('pagehide.acuDebugConsole');
+    };
+
     // 关闭按钮
     dialog.find('#debug-console-close, .acu-edit-overlay').on('click', function (e) {
       if (e.target === this || $(e.target).closest('.acu-close-btn').length) {
+        stopRefreshInterval();
         dialog.remove();
       }
     });
 
-    // 定期刷新日志显示（实时模式）
-    // [已删除] 自动滚动功能，避免出错
-    const refreshInterval = setInterval(() => {
-      if (dialog.length && dialog.is(':visible')) {
-        renderLogs();
-        updateCounts();
+    // 定期刷新日志显示（仅在弹窗仍在 DOM 且日志变化时重绘，断开连接自动停表）
+    refreshInterval = setInterval(() => {
+      const dialogEl = dialog[0];
+      if (!dialogEl || !dialogEl.isConnected) {
+        stopRefreshInterval();
+        return;
       }
+      if (!dialog.is(':visible')) return;
+      const logs = ConsoleCapture.logs;
+      const tail = logs.length > 0 ? logs[logs.length - 1] : null;
+      if (logs.length === lastRenderedLogCount && tail === lastRenderedLogTail) return;
+      lastRenderedLogCount = logs.length;
+      lastRenderedLogTail = tail;
+      renderLogs();
+      updateCounts();
     }, 500);
 
-    // 窗口关闭时清理定时器
-    dialog.on('remove', () => {
-      clearInterval(refreshInterval);
-    });
+    // 窗口关闭或页面卸载时可靠清理定时器
+    dialog.on('remove', stopRefreshInterval);
+    $(window).off('pagehide.acuDebugConsole').one('pagehide.acuDebugConsole', stopRefreshInterval);
   };
 
   // ========================================
@@ -52150,6 +52889,13 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       });
       if (!confirmed) return;
 
+      if (typeof dbApi.isTableFillInProgress === 'function' && dbApi.isTableFillInProgress()) {
+        if (window.toastr) {
+          window.toastr.warning('当前数据库正在执行填表任务，请等待填表完成后再修复模板');
+        }
+        return;
+      }
+
       const importResult = await (dbApi.importTemplateFromData as Function).call(dbApi, plan.repairedTemplate, {
         scope: 'chat',
       });
@@ -52157,7 +52903,18 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         throw new Error(importResult.error || importResult.message || '数据库本体拒绝导入修复后的模板');
       }
 
-      if (window.toastr) window.toastr.success(`已追加修复 ${plan.actions.length} 项当前聊天模板要求`);
+      const runtimeWarning =
+        importResult && typeof importResult === 'object'
+          ? (typeof importResult.postCommitWarning === 'string' && importResult.postCommitWarning) ||
+            (typeof importResult.warning === 'string' && importResult.warning) ||
+            (importResult.runtimeReady === false ? '模板已修复保存，但数据库运行时尚未就绪，请稍后核对或重载当前聊天。' : '')
+          : '';
+      if (runtimeWarning) {
+        console.warn('[DICE]智能修复表格模板后运行时提醒:', runtimeWarning);
+        if (window.toastr) window.toastr.warning(runtimeWarning, '表格模板提示');
+      } else if (window.toastr) {
+        window.toastr.success(`已追加修复 ${plan.actions.length} 项当前聊天模板要求`);
+      }
       currentOverlay?.remove();
       showTemplateInspectionModal();
     } catch (error) {
@@ -55083,10 +55840,33 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
   let fixedWrapperBoundsListenerWindow: Window | null = null;
   let fixedWrapperBoundsRefreshHandler: (() => void) | null = null;
   let fixedWrapperBoundsRaf: number | null = null;
+  let fixedAnchorObservedElements: HTMLElement[] = [];
   let fixedAnchorResizeObserver: ResizeObserver | null = null;
   let fixedAnchorMutationObserver: MutationObserver | null = null;
   let fixedAnchorMutationWindow: Window | null = null;
   let fixedAnchorMutationDocument: Document | null = null;
+  let sendTextareaMutationObserver: MutationObserver | null = null;
+  let sendTextareaMutationRaf: number | null = null;
+
+  const isSameObservedElementList = (left: readonly HTMLElement[], right: readonly HTMLElement[]): boolean => {
+    if (left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i++) {
+      if (left[i] !== right[i]) return false;
+    }
+    return true;
+  };
+
+  /** 忽略完全发生在 #chat 或 .acu-wrapper 内部的高频流式/渲染 DOM 变动，避免误触发全局锚点重建。 */
+  const hasRelevantHostAnchorMutation = (mutations: readonly MutationRecord[]): boolean => {
+    for (let i = 0; i < mutations.length; i++) {
+      const target = mutations[i].target;
+      const elem = target instanceof Element ? target : target?.parentElement;
+      if (!elem) return true;
+      if (elem.closest('#chat') || elem.closest('.acu-wrapper')) continue;
+      return true;
+    }
+    return false;
+  };
   let fixedAnchorTargetsRaf: number | null = null;
   let floatingCollapseBoundsListenerWindow: Window | null = null;
   let floatingCollapseBoundsRefreshHandler: (() => void) | null = null;
@@ -55334,29 +56114,32 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     const viewportHeight =
       visualViewport?.height || targetWindow.innerHeight || targetDocument.documentElement.clientHeight || 0;
     const viewportBottom = viewportTop + viewportHeight;
-    const candidates = getViewportBottomAnchorElements(targetDocument)
-      .filter((el): el is HTMLElement => {
-        const style = targetWindow.getComputedStyle(el);
-        if (style.display === 'none' || style.visibility === 'hidden') return false;
-        const rect = el.getBoundingClientRect();
-        const isComposerElement = VIEWPORT_COMPOSER_ELEMENT_IDS.has(el.id) || el.tagName.toLowerCase() === 'textarea';
-        const minTopRatio = isComposerElement ? 0.2 : 0.45;
-        const maxHeight = isComposerElement
-          ? Math.max(520, viewportHeight * 0.75)
-          : Math.max(220, viewportHeight * 0.4);
-        if (rect.width <= 0 || rect.height <= 0) return false;
-        if (viewportHeight <= 0) return rect.bottom > 0;
-        if (rect.top < viewportTop || rect.bottom > viewportBottom + 80) return false;
-        if (rect.top < viewportTop + viewportHeight * minTopRatio) return false;
-        if (rect.height > maxHeight) return false;
-        return true;
-      })
-      .map(el => el.getBoundingClientRect());
+    let minTop = Infinity;
+    const anchors = getViewportBottomAnchorElements(targetDocument);
+    for (let i = 0; i < anchors.length; i++) {
+      const el = anchors[i];
+      const style = targetWindow.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden') continue;
+      const rect = el.getBoundingClientRect();
+      const isComposerElement = VIEWPORT_COMPOSER_ELEMENT_IDS.has(el.id) || el.tagName.toLowerCase() === 'textarea';
+      const minTopRatio = isComposerElement ? 0.2 : 0.45;
+      const maxHeight = isComposerElement
+        ? Math.max(520, viewportHeight * 0.75)
+        : Math.max(220, viewportHeight * 0.4);
+      if (rect.width <= 0 || rect.height <= 0) continue;
+      if (viewportHeight <= 0) {
+        if (rect.bottom > 0 && rect.top < minTop) minTop = rect.top;
+        continue;
+      }
+      if (rect.top < viewportTop || rect.bottom > viewportBottom + 80) continue;
+      if (rect.top < viewportTop + viewportHeight * minTopRatio) continue;
+      if (rect.height > maxHeight) continue;
+      if (rect.top < minTop) minTop = rect.top;
+    }
 
-    if (candidates.length === 0 || viewportHeight <= 0) return 12;
+    if (!Number.isFinite(minTop) || viewportHeight <= 0) return 12;
 
-    const top = Math.min(...candidates.map(rect => rect.top));
-    const offset = viewportBottom - top + 8;
+    const offset = viewportBottom - minTop + 8;
     const maxOffset = Math.max(12, Math.round(viewportHeight * 0.65));
     return Math.min(maxOffset, Math.max(12, Math.round(offset)));
   };
@@ -55378,95 +56161,102 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
 
     if (wrapper.ownerDocument !== targetDocument || wrapper.parentElement !== targetDocument.body) {
       targetDocument.body.appendChild(wrapper);
+      delete wrapper.dataset.acuViewportBoundsKey;
     }
-
-    wrapper.style.setProperty('position', 'fixed', 'important');
-    wrapper.style.setProperty('display', 'flex', 'important');
-    wrapper.style.setProperty('flex-direction', 'column-reverse', 'important');
-    wrapper.style.setProperty('visibility', 'visible', 'important');
-    wrapper.style.setProperty('opacity', '1', 'important');
-    const isCompactCollapsed = getCollapsedState() && normalizeCollapseStyle(config.collapseStyle) === 'pill';
-    wrapper.style.setProperty('pointer-events', isCompactCollapsed ? 'none' : 'auto', 'important');
-    wrapper.style.setProperty('top', 'auto', 'important');
-    wrapper.style.setProperty('margin', '0', 'important');
-    wrapper.style.setProperty('box-sizing', 'border-box', 'important');
-    wrapper.style.setProperty('z-index', '1000', 'important');
 
     const navContainer = wrapper.querySelector<HTMLElement>('.acu-nav-container');
-    if (navContainer) {
-      navContainer.style.setProperty('visibility', 'visible', 'important');
-      navContainer.style.setProperty('opacity', '1', 'important');
-      navContainer.style.setProperty('pointer-events', 'auto', 'important');
-    }
-
     const expandTrigger = wrapper.querySelector<HTMLElement>('.acu-expand-trigger');
-    if (expandTrigger) {
-      expandTrigger.style.setProperty('display', 'flex', 'important');
-      expandTrigger.style.setProperty('visibility', 'visible', 'important');
-      expandTrigger.style.setProperty('opacity', '1', 'important');
-      expandTrigger.style.setProperty('pointer-events', 'auto', 'important');
-    }
+    const navigationAnchor = navContainer || expandTrigger || wrapper;
+    const isCompactCollapsed = getCollapsedState() && normalizeCollapseStyle(config.collapseStyle) === 'pill';
 
+    // 阶段 1：只读测量（全部几何读取集中在写入之前，避免写-读-写强同步回流）
     const visualViewport = targetWindow.visualViewport;
-    const getViewportHeight = () =>
+    const viewportTop = visualViewport?.offsetTop || 0;
+    const viewportHeight =
       visualViewport?.height || targetWindow.innerHeight || targetDocument.documentElement.clientHeight || 0;
-    const updateViewportNavigationSafety = (navigationAnchor: HTMLElement, bottomOffset: number) => {
-      const viewportTop = visualViewport?.offsetTop || 0;
-      const viewportHeight = getViewportHeight();
-      const navigationRect = navigationAnchor.getBoundingClientRect();
-      const navigationHeight = Math.max(0, Math.ceil(navigationRect.height || navigationAnchor.offsetHeight || 0));
-      if (viewportHeight > 0) {
-        const panelMaxHeight = Math.max(180, Math.floor(viewportHeight - bottomOffset - navigationHeight - 24));
-        wrapper.style.setProperty('--acu-viewport-panel-max-height', `${panelMaxHeight}px`);
-        wrapper.style.setProperty('--acu-viewport-nav-height', `${navigationHeight}px`);
-      }
-
-      // SillyTavern 移动/平板布局可能会移动宿主滚动根，fixed 子元素要按导航盘实际位置校正。
-      const rawRect = navigationAnchor.getBoundingClientRect();
-      if (viewportHeight > 0 && rawRect.height > 0) {
-        const desiredBottom = viewportTop + viewportHeight - bottomOffset;
-        const correctionY = desiredBottom - rawRect.bottom;
-        if (Number.isFinite(correctionY) && Math.abs(correctionY) > 1) {
-          wrapper.style.setProperty('transform', `translate3d(0, ${Math.round(correctionY)}px, 0)`, 'important');
-        }
-      }
-    };
     const viewportWidth =
       visualViewport?.width ||
       targetWindow.innerWidth ||
       targetDocument.documentElement.clientWidth ||
       window.innerWidth ||
       0;
-    if (viewportWidth > 0 && viewportWidth <= 768) {
-      const left = visualViewport?.offsetLeft || 0;
-      const bottomOffset = getViewportBottomOffset();
-      const navigationAnchor = navContainer || expandTrigger || wrapper;
-      wrapper.style.setProperty('left', `${left}px`, 'important');
-      wrapper.style.setProperty('right', 'auto', 'important');
-      wrapper.style.setProperty('width', `${Math.max(280, Math.round(viewportWidth))}px`, 'important');
-      wrapper.style.setProperty('max-width', `${Math.max(280, Math.round(viewportWidth))}px`, 'important');
-      wrapper.style.setProperty('transform', 'none', 'important');
-      wrapper.style.setProperty('bottom', `${bottomOffset}px`, 'important');
-      updateViewportNavigationSafety(navigationAnchor, bottomOffset);
+    const bottomOffset = getViewportBottomOffset();
+    const isMobileViewport = viewportWidth > 0 && viewportWidth <= 768;
+
+    let left: number;
+    let width: number;
+    if (isMobileViewport) {
+      left = visualViewport?.offsetLeft || 0;
+      width = Math.max(280, Math.round(viewportWidth));
+    } else {
+      const rect = getViewportAnchorRect();
+      if (!rect || rect.width <= 0) return;
+      left = Math.max(0, rect.left);
+      const right = Math.min(viewportWidth, rect.right);
+      width = Math.max(280, right - left);
+    }
+
+    const navigationRect = navigationAnchor.getBoundingClientRect();
+    const navigationHeight = Math.max(0, Math.ceil(navigationRect.height || navigationAnchor.offsetHeight || 0));
+    const panelMaxHeight =
+      viewportHeight > 0 ? Math.max(180, Math.floor(viewportHeight - bottomOffset - navigationHeight - 24)) : 0;
+
+    // 阶段 2：像素脏值比对，与上次结果完全一致时跳过全部 DOM 写入
+    const baseKey = `${isCompactCollapsed ? 1 : 0}|${Math.round(left)}|${Math.round(width)}|${bottomOffset}|${panelMaxHeight}|${navigationHeight}|${Math.round(viewportTop)}|${Math.round(viewportHeight)}`;
+    const needsStaticInit = wrapper.dataset.acuViewportStyled !== '1';
+    if (!needsStaticInit && wrapper.dataset.acuViewportBoundsKey === baseKey) {
       return;
     }
 
-    const rect = getViewportAnchorRect();
-    if (!rect) return;
-    if (rect.width <= 0) return;
+    // 阶段 3：批量写入样式
+    if (needsStaticInit) {
+      wrapper.style.setProperty('position', 'fixed', 'important');
+      wrapper.style.setProperty('display', 'flex', 'important');
+      wrapper.style.setProperty('flex-direction', 'column-reverse', 'important');
+      wrapper.style.setProperty('visibility', 'visible', 'important');
+      wrapper.style.setProperty('opacity', '1', 'important');
+      wrapper.style.setProperty('top', 'auto', 'important');
+      wrapper.style.setProperty('margin', '0', 'important');
+      wrapper.style.setProperty('box-sizing', 'border-box', 'important');
+      wrapper.style.setProperty('z-index', '1000', 'important');
+      if (navContainer) {
+        navContainer.style.setProperty('visibility', 'visible', 'important');
+        navContainer.style.setProperty('opacity', '1', 'important');
+        navContainer.style.setProperty('pointer-events', 'auto', 'important');
+      }
+      if (expandTrigger) {
+        expandTrigger.style.setProperty('display', 'flex', 'important');
+        expandTrigger.style.setProperty('visibility', 'visible', 'important');
+        expandTrigger.style.setProperty('opacity', '1', 'important');
+        expandTrigger.style.setProperty('pointer-events', 'auto', 'important');
+      }
+      wrapper.dataset.acuViewportStyled = '1';
+    }
 
-    const left = Math.max(0, rect.left);
-    const right = Math.min(viewportWidth, rect.right);
-    const width = Math.max(280, right - left);
-    const bottomOffset = getViewportBottomOffset();
-
+    wrapper.style.setProperty('pointer-events', isCompactCollapsed ? 'none' : 'auto', 'important');
     wrapper.style.setProperty('left', `${left}px`, 'important');
     wrapper.style.setProperty('right', 'auto', 'important');
     wrapper.style.setProperty('width', `${width}px`, 'important');
     wrapper.style.setProperty('max-width', `${width}px`, 'important');
     wrapper.style.setProperty('transform', 'none', 'important');
     wrapper.style.setProperty('bottom', `${bottomOffset}px`, 'important');
-    updateViewportNavigationSafety(navContainer || expandTrigger || wrapper, bottomOffset);
+    if (panelMaxHeight > 0) {
+      wrapper.style.setProperty('--acu-viewport-panel-max-height', `${panelMaxHeight}px`);
+      wrapper.style.setProperty('--acu-viewport-nav-height', `${navigationHeight}px`);
+    }
+
+    // SillyTavern 移动/平板布局可能会移动宿主滚动根，仅在视口偏移时按单次实测位置校正
+    if (viewportHeight > 0 && navigationRect.height > 0 && (viewportTop !== 0 || isMobileViewport)) {
+      const rawRect = navigationAnchor.getBoundingClientRect();
+      if (rawRect.height > 0) {
+        const desiredBottom = viewportTop + viewportHeight - bottomOffset;
+        const correctionY = desiredBottom - rawRect.bottom;
+        if (Number.isFinite(correctionY) && Math.abs(correctionY) > 1) {
+          wrapper.style.setProperty('transform', `translate3d(0, ${Math.round(correctionY)}px, 0)`, 'important');
+        }
+      }
+    }
+    wrapper.dataset.acuViewportBoundsKey = baseKey;
   };
 
   const updateFixedWrapperBounds = () => {
@@ -55487,9 +56277,11 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     const chat = targetDocument.querySelector<HTMLElement>('#chat');
     if (chat && wrapper.ownerDocument === targetDocument && wrapper.parentElement !== chat) {
       chat.appendChild(wrapper);
+      delete wrapper.dataset.acuFixedBoundsKey;
     }
     if (chat && wrapper.parentElement === chat && chat.lastElementChild !== wrapper) {
       chat.appendChild(wrapper);
+      delete wrapper.dataset.acuFixedBoundsKey;
     }
 
     const visualViewport = targetWindow.visualViewport;
@@ -55516,6 +56308,9 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     if (parentWidth <= 0) return;
 
     const applyFixedWrapperLayout = (width: number, marginLeft: number) => {
+      const nextKey = `${width}|${marginLeft}`;
+      if (wrapper.dataset.acuFixedBoundsKey === nextKey) return;
+      wrapper.dataset.acuFixedBoundsKey = nextKey;
       wrapper.style.setProperty('box-sizing', 'border-box');
       wrapper.style.setProperty('width', `${width}px`);
       wrapper.style.setProperty('max-width', `${width}px`);
@@ -55568,24 +56363,38 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       fixedAnchorResizeObserver.disconnect();
       fixedAnchorResizeObserver = null;
     }
+    fixedAnchorObservedElements = [];
   };
 
   const refreshFixedAnchorResizeObserver = (targetWindow: Window, targetDocument: Document) => {
-    clearFixedAnchorResizeObserver();
-    if (!fixedWrapperBoundsRefreshHandler) return;
+    if (!fixedWrapperBoundsRefreshHandler) {
+      clearFixedAnchorResizeObserver();
+      return;
+    }
 
     const ResizeObserverCtor = targetWindow.ResizeObserver || window.ResizeObserver;
-    if (!ResizeObserverCtor) return;
+    if (!ResizeObserverCtor) {
+      clearFixedAnchorResizeObserver();
+      return;
+    }
 
-    fixedAnchorResizeObserver = new ResizeObserverCtor(() => fixedWrapperBoundsRefreshHandler?.());
-    getViewportBottomAnchorElements(targetDocument).forEach(el => fixedAnchorResizeObserver?.observe(el));
-
+    const nextElements = [...getViewportBottomAnchorElements(targetDocument)];
     const wrapper =
       targetDocument.querySelector<HTMLElement>(`${DICE_ROOT_SELECTOR}.acu-mode-fixed`) ||
       document.querySelector<HTMLElement>(`${DICE_ROOT_SELECTOR}.acu-mode-fixed`);
-    if (wrapper?.parentElement) {
-      fixedAnchorResizeObserver.observe(wrapper.parentElement);
+    if (wrapper?.parentElement && !nextElements.includes(wrapper.parentElement)) {
+      nextElements.push(wrapper.parentElement);
     }
+
+    // 锚点元素集合未变化时直接复用已有 ResizeObserver，避免每帧销毁重建
+    if (fixedAnchorResizeObserver && isSameObservedElementList(fixedAnchorObservedElements, nextElements)) {
+      return;
+    }
+
+    clearFixedAnchorResizeObserver();
+    fixedAnchorResizeObserver = new ResizeObserverCtor(() => fixedWrapperBoundsRefreshHandler?.());
+    nextElements.forEach(el => fixedAnchorResizeObserver?.observe(el));
+    fixedAnchorObservedElements = nextElements;
   };
 
   const scheduleFixedAnchorTargetRefresh = () => {
@@ -55627,7 +56436,10 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     if (!targetDocument.body) return;
 
     const MutationObserverCtor = targetWindow.MutationObserver || window.MutationObserver;
-    fixedAnchorMutationObserver = new MutationObserverCtor(() => scheduleFixedAnchorTargetRefresh());
+    fixedAnchorMutationObserver = new MutationObserverCtor(mutations => {
+      if (!hasRelevantHostAnchorMutation(mutations)) return;
+      scheduleFixedAnchorTargetRefresh();
+    });
     fixedAnchorMutationObserver.observe(targetDocument.body, { childList: true, subtree: true });
     fixedAnchorMutationWindow = targetWindow;
     fixedAnchorMutationDocument = targetDocument;
@@ -55767,11 +56579,18 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
   };
 
   const refreshViewportInputTargetListeners = (targetWindow: Window, targetDocument: Document) => {
-    clearViewportInputTargetListeners();
-
-    if (!viewportBoundsRefreshHandler) return;
+    if (!viewportBoundsRefreshHandler) {
+      clearViewportInputTargetListeners();
+      return;
+    }
 
     const elements = getViewportBottomAnchorElements(targetDocument);
+    // 锚点元素未变化时直接复用已有监听与 ResizeObserver，避免高频 DOM 变动反复解绑/重绑
+    if (isSameObservedElementList(viewportInputObservedElements, elements) && viewportInputResizeObserver) {
+      return;
+    }
+
+    clearViewportInputTargetListeners();
     const eventHandler = viewportBoundsRefreshHandler as EventListener;
     viewportInputObservedElements = elements;
 
@@ -55827,7 +56646,10 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     if (!targetDocument.body) return;
 
     const MutationObserverCtor = targetWindow.MutationObserver || window.MutationObserver;
-    viewportInputMutationObserver = new MutationObserverCtor(() => scheduleViewportInputTargetRefresh());
+    viewportInputMutationObserver = new MutationObserverCtor(mutations => {
+      if (!hasRelevantHostAnchorMutation(mutations)) return;
+      scheduleViewportInputTargetRefresh();
+    });
     viewportInputMutationObserver.observe(targetDocument.body, { childList: true, subtree: true });
     viewportInputMutationWindow = targetWindow;
     viewportInputMutationDocument = targetDocument;
@@ -55970,9 +56792,9 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
               lastChild.addClass('acu-dice-result-revealing');
             }
 
-            // 步骤2：使用RAF在下一帧快速执行隐藏逻辑
+            // 步骤2：使用RAF在下一帧快速执行增量隐藏逻辑（仅扫描尾窗，避免 0..N 全聊天扫描）
             requestAnimationFrame(() => {
-              hideDiceResultsInUserMessages();
+              hideDiceResultsInUserMessages({ fullScan: false });
 
               // 步骤3：隐藏完成后移除遮罩，触发揭示动画
               requestAnimationFrame(() => {
@@ -56020,6 +56842,11 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
                 console.info(`[DICE]自动替换完成，共影响 ${transformResult.totalApplied} 处数据`);
 
                 saveSheetsViaJsonFloorWithoutTracking(rawData, transformResult.modifiedSheetKeys)
+                  .then(refreshedData => {
+                    if (refreshedData) {
+                      rememberAutoRegexTransform(createAutoRegexTransformKey(refreshedData, enabledRules));
+                    }
+                  })
                   .catch(err => {
                     console.warn('[DICE]自动转换后保存数据失败:', err);
                   })
@@ -56050,7 +56877,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         cachedRawData =
           typeof structuredClone === 'function' ? structuredClone(rawData) : JSON.parse(JSON.stringify(rawData));
 
-        const existingSnapshot = loadSnapshot();
+        const existingSnapshot = peekSnapshot();
         const currentCtx = getCurrentContextFingerprint();
 
         // 检查快照是否有效（存在且包含实际表数据）
@@ -56075,7 +56902,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     const $searchInput = $('.acu-search-input');
     if ($(DICE_ROOT_SELECTOR).length && $searchInput.is(':focus')) {
       if (rawData) {
-        if (!isSaving) currentDiffMap = generateDiffMap(rawData);
+        if (!isSaving) currentDiffMap = generateDiffMap(rawData, peekSnapshot());
         const tables = processJsonData(rawData);
         const activeTab = getActiveTabState();
         const currentTabName = activeTab && tables[activeTab] ? activeTab : null;
@@ -56104,11 +56931,17 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     }
 
     const tables = processJsonData(rawData || {});
+    const renderSnapshot = rawData ? peekSnapshot() : null;
+    let precomputedChangesCount = 0;
 
     if (isSaving) {
       currentDiffMap = new Set();
+    } else if (rawData && renderSnapshot) {
+      const summary = computeDiffSummary(renderSnapshot, rawData);
+      currentDiffMap = summary.diffSet;
+      precomputedChangesCount = summary.changesCount;
     } else {
-      currentDiffMap = generateDiffMap(rawData);
+      currentDiffMap = new Set();
     }
 
     const savedOrder = getSavedTableOrder();
@@ -56278,17 +57111,18 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
                     <div class="acu-nav-items" id="acu-nav-items">
             `;
 
-      // === 计算变更数量 + 验证错误数量（供审核按钮显示） ===
-      const isChangesActive = Store.get('acu_changes_panel_active', false);
-      const isFavoritesActive = Store.get('acu_favorites_panel_active', false);
-      const isSimpleModeNav = Store.get(STORAGE_KEY_VALIDATION_MODE, false);
-      let changesCount = 0;
+      // === 复用本趟单次 Diff 变更数量 + 验证错误数量（供审核按钮显示并同步给 UpdateController 避免二次全库验证） ===
+      const isChangesActive = Store.getReadonly('acu_changes_panel_active', false);
+      const isFavoritesActive = Store.getReadonly('acu_favorites_panel_active', false);
+      const isSimpleModeNav = Store.getReadonly(STORAGE_KEY_VALIDATION_MODE, false);
+      let changesCount = precomputedChangesCount;
       let validationErrorCount = 0;
       if (rawData) {
-        const snapshot = loadSnapshot();
-        changesCount = countRuntimeDataChanges(snapshot, rawData);
-        // 计算验证错误数量
+        if (isSaving) {
+          changesCount = countRuntimeDataChanges(renderSnapshot, rawData);
+        }
         validationErrorCount = ValidationEngine.getErrorCount(rawData);
+        UpdateController.recordValidationResult(rawData, validationErrorCount);
       }
       // 数据验证模式只显示验证错误数量，完整审核模式只显示变更数量
       const isValidationMode = isSimpleModeNav;
@@ -56826,7 +57660,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
   };
   // [新增] 渲染变更审核面板
   const renderChangesPanel = rawData => {
-    const snapshot = loadSnapshot();
+    const snapshot = peekSnapshot();
     const config = getConfig();
 
     // 运行数据验证
@@ -58754,7 +59588,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       .map((cell, idx) => {
         if (idx === 0) return '';
         const headerName = headers[idx] || `列 ${idx}`;
-        const val = cell || '';
+        const val = cell ?? '';
         return `
                 <div class="acu-card-edit-field">
                     <label class="acu-card-edit-label">${escapeHtml(headerName)}</label>
@@ -58800,9 +59634,6 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     dialog.find('textarea').on('input', function () {
       adjustHeight(this);
     });
-    dialog.find('textarea').on('input', function () {
-      adjustHeight(this);
-    });
 
     const closeDialog = () => {
       isSettingsOpen = false;
@@ -58811,82 +59642,100 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     dialog.find('#dlg-change-cancel').click(closeDialog);
     setupOverlayClose(dialog, 'acu-edit-overlay', closeDialog);
 
-    dialog.find('#dlg-change-save').click(async () => {
-      let rawData = cachedRawData || getTableData();
-      if (rawData && rawData[tableKey]) {
-        const currentRow = rawData[tableKey]?.content?.[rowIndex + 1];
-        if (!currentRow) {
-          closeDialog();
-          return;
-        }
-
-        const nextRow = [...currentRow];
-        let hasChanges = false;
-        dialog.find('textarea').each(function () {
-          const colIdx = parseInt($(this).data('col'));
-          const newVal = $(this).val();
-          if (String(nextRow[colIdx]) !== String(newVal)) {
-            hasChanges = true;
-            nextRow[colIdx] = newVal;
-          }
-        });
-
-        if (hasChanges) {
-          // 1. 保存到数据库（不更新快照）
-          try {
-            await saveRowInstantly(tableKey, rowIndex, nextRow, {
-              tableName,
-              headers,
-              currentRow,
-              sourceData: rawData,
-              sheet: rawData?.[tableKey],
-            });
-          } catch (e) {
-            console.error('[DICE]ACU 保存失败:', e);
-            let errorMessage = e.message || '保存出错，请检查数据格式和大小';
-            // 检查是否是 "Settings could not be saved" 相关的错误
-            const errorMsg = String(e);
-            if (
-              errorMsg.includes('Settings could not be saved') ||
-              errorMsg.includes('server connection') ||
-              errorMsg.includes('data loss')
-            ) {
-              errorMessage = '保存失败：服务器连接问题或数据过大，请检查网络连接或减少数据量';
-            }
-            if (window.toastr) {
-              showActionableErrorToast(errorMessage, { title: '保存失败', suggestion: 'save', toastrOptions: { timeOut: 7000 } });
-            } else {
-              void showDiceSystemConfirmDialog({
-                title: '保存失败',
-                message: errorMessage,
-                iconClass: 'fa-triangle-exclamation',
-                confirmText: '知道了',
-                tone: 'danger',
-                hideCancel: true,
-              });
-            }
-            // 保存失败时不关闭对话框，让用户重试
+    let isSubmitting = false;
+    const $saveBtn = dialog.find('#dlg-change-save');
+    const originalSaveBtnHtml = $saveBtn.html();
+    $saveBtn.click(async () => {
+      if (isSubmitting) return;
+      isSubmitting = true;
+      $saveBtn.prop('disabled', true).html('<i class="fa-solid fa-spinner fa-spin"></i> 保存中...');
+      let shouldClose = false;
+      try {
+        let rawData = cachedRawData || getTableData();
+        if (rawData && rawData[tableKey]) {
+          const currentRow = rawData[tableKey]?.content?.[rowIndex + 1];
+          if (!currentRow) {
+            shouldClose = true;
             return;
           }
 
-          // 2. 只更新快照中这一行（关键！）
-          const snapshot = loadSnapshot();
-          const snapshotEntry = snapshot ? findDiffSnapshotEntry(snapshot, tableKey, rawData[tableKey]) : null;
-          if (acceptDiffSnapshotRow(snapshotEntry?.sheet, getDiffSheetByKey(cachedRawData || getTableData() || rawData, tableKey), rowIndex, normalizeDiffRow(nextRow))) {
-            saveSnapshot(snapshot);
+          const nextRow = [...currentRow];
+          let hasChanges = false;
+          dialog.find('textarea').each(function () {
+            const colIdx = parseInt($(this).data('col'));
+            const newVal = String($(this).val() ?? '').replace(/\r\n/g, '\n');
+            const oldVal = String(nextRow[colIdx] ?? '').replace(/\r\n/g, '\n');
+            if (oldVal !== newVal) {
+              hasChanges = true;
+              nextRow[colIdx] = newVal;
+            }
+          });
+
+          if (hasChanges) {
+            // 1. 保存到数据库（不更新快照）
+            try {
+              await saveRowInstantly(tableKey, rowIndex, nextRow, {
+                tableName,
+                headers,
+                currentRow,
+                sourceData: rawData,
+                sheet: rawData?.[tableKey],
+                skipNotify: true,
+              });
+            } catch (e) {
+              console.error('[DICE]ACU 保存失败:', e);
+              let errorMessage = e.message || '保存出错，请检查数据格式和大小';
+              // 检查是否是 "Settings could not be saved" 相关的错误
+              const errorMsg = String(e);
+              if (
+                errorMsg.includes('Settings could not be saved') ||
+                errorMsg.includes('server connection') ||
+                errorMsg.includes('data loss')
+              ) {
+                errorMessage = '保存失败：服务器连接问题或数据过大，请检查网络连接或减少数据量';
+              }
+              if (window.toastr) {
+                showActionableErrorToast(errorMessage, { title: '保存失败', suggestion: 'save', toastrOptions: { timeOut: 7000 } });
+              } else {
+                void showDiceSystemConfirmDialog({
+                  title: '保存失败',
+                  message: errorMessage,
+                  iconClass: 'fa-triangle-exclamation',
+                  confirmText: '知道了',
+                  tone: 'danger',
+                  hideCancel: true,
+                });
+              }
+              // 保存失败时不关闭对话框，让用户重试
+              return;
+            }
+
+            // 2. 只更新快照中这一行（关键！）
+            const snapshot = loadSnapshot();
+            const snapshotEntry = snapshot ? findDiffSnapshotEntry(snapshot, tableKey, rawData[tableKey]) : null;
+            if (acceptDiffSnapshotRow(snapshotEntry?.sheet, getDiffSheetByKey(cachedRawData || getTableData() || rawData, tableKey), rowIndex, normalizeDiffRow(nextRow))) {
+              saveSnapshot(snapshot);
+            }
+
+            // 3. 重新计算 diffMap 并刷新变更面板
+            const latestRawData = cachedRawData || getTableData() || rawData;
+            currentDiffMap = generateDiffMap(latestRawData);
+
+            // 4. 刷新变更面板
+            const $panel = $('#acu-data-area');
+            $panel.html(renderChangesPanel(latestRawData));
+            bindChangesEvents();
           }
-
-          // 3. 重新计算 diffMap 并刷新变更面板
-          const latestRawData = cachedRawData || getTableData() || rawData;
-          currentDiffMap = generateDiffMap(latestRawData);
-
-          // 4. 刷新变更面板
-          const $panel = $('#acu-data-area');
-          $panel.html(renderChangesPanel(latestRawData));
-          bindChangesEvents();
+        }
+        shouldClose = true;
+      } finally {
+        isSubmitting = false;
+        if (shouldClose) {
+          closeDialog();
+        } else {
+          $saveBtn.prop('disabled', false).html(originalSaveBtnHtml);
         }
       }
-      closeDialog();
     });
   };
   // [新增] 变更面板专用单字段编辑弹窗
@@ -58963,12 +59812,12 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     });
 
     dialog.find('#dlg-single-save').click(async () => {
-      const newVal = $textarea.val();
+      const newVal = String($textarea.val() ?? '').replace(/\r\n/g, '\n');
       let rawData = cachedRawData || getTableData();
 
       if (rawData && rawData[tableKey] && rawData[tableKey].content) {
         const currentRow = rawData[tableKey].content[rowIndex + 1];
-        if (currentRow && String(currentRow[colIndex]) !== String(newVal)) {
+        if (currentRow && String(currentRow[colIndex] ?? '').replace(/\r\n/g, '\n') !== newVal) {
           const nextRow = [...currentRow];
           nextRow[colIndex] = newVal;
           await saveRowInstantly(tableKey, rowIndex, nextRow, {
@@ -58977,6 +59826,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
             currentRow,
             sourceData: rawData,
             sheet: rawData[tableKey],
+            skipNotify: true,
           });
 
           // 只更新快照中这一个单元格
@@ -59069,46 +59919,66 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     });
 
     // 保存
-    dialog.find('#dlg-row-save').click(async () => {
-      let rawData = cachedRawData || getTableData();
-      if (!rawData?.[tableKey]?.content?.[rowIndex + 1]) {
-        closeDialog();
-        return;
-      }
-
-      const currentRow = rawData[tableKey].content[rowIndex + 1];
-      const nextRow = [...currentRow];
-      let hasChanges = false;
-
-      dialog.find('textarea').each(function () {
-        const colIdx = parseInt($(this).data('col'));
-        const newVal = $(this).val();
-        if (String(nextRow[colIdx]) !== String(newVal)) {
-          hasChanges = true;
-          nextRow[colIdx] = newVal;
+    let isSubmitting = false;
+    const $saveBtn = dialog.find('#dlg-row-save');
+    const originalSaveBtnHtml = $saveBtn.html();
+    $saveBtn.click(async () => {
+      if (isSubmitting) return;
+      isSubmitting = true;
+      $saveBtn.prop('disabled', true).html('<i class="fa-solid fa-spinner fa-spin"></i> 保存中...');
+      let shouldClose = false;
+      try {
+        let rawData = cachedRawData || getTableData();
+        if (!rawData?.[tableKey]?.content?.[rowIndex + 1]) {
+          shouldClose = true;
+          return;
         }
-      });
 
-      if (hasChanges) {
-        await saveRowInstantly(tableKey, rowIndex, nextRow, {
-          tableName,
-          headers,
-          currentRow,
-          sourceData: rawData,
-          sheet: rawData[tableKey],
+        const currentRow = rawData[tableKey].content[rowIndex + 1];
+        const nextRow = [...currentRow];
+        let hasChanges = false;
+
+        dialog.find('textarea').each(function () {
+          const colIdx = parseInt($(this).data('col'));
+          const newVal = String($(this).val() ?? '').replace(/\r\n/g, '\n');
+          const oldVal = String(nextRow[colIdx] ?? '').replace(/\r\n/g, '\n');
+          if (oldVal !== newVal) {
+            hasChanges = true;
+            nextRow[colIdx] = newVal;
+          }
         });
 
-        // 更新快照中这一行
-        const snapshot = loadSnapshot();
-        const snapshotEntry = snapshot ? findDiffSnapshotEntry(snapshot, tableKey, rawData[tableKey]) : null;
-        if (acceptDiffSnapshotRow(snapshotEntry?.sheet, getDiffSheetByKey(cachedRawData || getTableData() || rawData, tableKey), rowIndex, normalizeDiffRow(nextRow))) {
-          saveSnapshot(snapshot);
-        }
+        if (hasChanges) {
+          await saveRowInstantly(tableKey, rowIndex, nextRow, {
+            tableName,
+            headers,
+            currentRow,
+            sourceData: rawData,
+            sheet: rawData[tableKey],
+            skipNotify: true,
+          });
 
-        currentDiffMap = generateDiffMap(cachedRawData || getTableData() || rawData);
-        refreshChangesPanel();
+          // 更新快照中这一行
+          const snapshot = loadSnapshot();
+          const snapshotEntry = snapshot ? findDiffSnapshotEntry(snapshot, tableKey, rawData[tableKey]) : null;
+          if (acceptDiffSnapshotRow(snapshotEntry?.sheet, getDiffSheetByKey(cachedRawData || getTableData() || rawData, tableKey), rowIndex, normalizeDiffRow(nextRow))) {
+            saveSnapshot(snapshot);
+          }
+
+          currentDiffMap = generateDiffMap(cachedRawData || getTableData() || rawData);
+          refreshChangesPanel();
+        }
+        shouldClose = true;
+      } catch (e) {
+        console.error('[DICE]ACU 对比整体编辑保存失败:', e);
+      } finally {
+        isSubmitting = false;
+        if (shouldClose) {
+          closeDialog();
+        } else {
+          $saveBtn.prop('disabled', false).html(originalSaveBtnHtml);
+        }
       }
-      closeDialog();
     });
   };
   const renderDashboard = allTables => {
@@ -60625,16 +61495,38 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     return legacy && typeof legacy === 'object' ? (legacy as Record<string, unknown>) : null;
   };
 
+  const GACHA_HEARTBEAT_PERSIST_INTERVAL_MS = 30_000;
+  let gachaLegacyKeyCleanedInSession = false;
+  let gachaStateMemoryCache: { key: string; state: GachaState; dirty: boolean; lastPersistedAt: number } | null = null;
+  let gachaVisibilityListener: (() => void) | null = null;
+
+  const invalidateGachaStateMemoryCache = (): void => {
+    gachaStateMemoryCache = null;
+  };
+
   const saveStoredGachaStateSnapshot = (state: GachaState): boolean => {
-    const saved = Store.set(getGachaStateStorageKey(), cloneGachaState(state));
+    const storageKey = getGachaStateStorageKey();
+    const saved = Store.set(storageKey, state);
     if (!saved) {
       console.error('[DICE][GACHA]骰子商店状态保存失败');
       return false;
     }
-    try {
-      diceStorage.removeItem(STORAGE_KEY_GACHA_STATE);
-    } catch (error) {
-      console.warn('[DICE][GACHA]清理旧版骰运缓存失败:', error);
+    gachaStateMemoryCache = {
+      key: storageKey,
+      state: cloneGachaState(state),
+      dirty: false,
+      lastPersistedAt: Date.now(),
+    };
+    if (!gachaLegacyKeyCleanedInSession) {
+      gachaLegacyKeyCleanedInSession = true;
+      try {
+        if (diceStorage.getItem(STORAGE_KEY_GACHA_STATE) !== null) {
+          diceStorage.removeItem(STORAGE_KEY_GACHA_STATE);
+        }
+      } catch (error) {
+        gachaLegacyKeyCleanedInSession = false;
+        console.warn('[DICE][GACHA]清理旧版骰运缓存失败:', error);
+      }
     }
     return true;
   };
@@ -61597,6 +62489,8 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         warnings.push(`${key} 回滚失败：${message}`);
       }
     });
+    if (typeof invalidateGachaStateMemoryCache === 'function') invalidateGachaStateMemoryCache();
+    if (typeof Store?.invalidate === 'function') Store.invalidate();
     try {
       await diceStorage.flush();
     } catch (error) {
@@ -65297,19 +66191,41 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     refreshGachaVisualization();
   };
 
-  const flushGachaHeartbeatProgress = (_persistProgress: boolean) => {
-    const state = getGachaState(undefined, true);
-    if (!state) return;
+  const flushGachaHeartbeatProgress = (forcePersist: boolean) => {
+    const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+    const storageKey = getGachaStateStorageKey();
+
+    // 页面隐藏且非强制落盘时暂停心跳累计与存储读写
+    if (isHidden && !forcePersist) {
+      if (gachaStateMemoryCache && gachaStateMemoryCache.key === storageKey) {
+        gachaStateMemoryCache.state.inputStats.lastHeartbeatAt = Date.now();
+      }
+      return;
+    }
+
+    let state: GachaState | null;
+    if (gachaStateMemoryCache && gachaStateMemoryCache.key === storageKey) {
+      state = gachaStateMemoryCache.state;
+    } else {
+      state = getGachaState(undefined, true);
+      if (!state) return;
+      gachaStateMemoryCache = {
+        key: storageKey,
+        state,
+        dirty: false,
+        lastPersistedAt: Date.now(),
+      };
+    }
 
     const now = Date.now();
     const lastHeartbeatAt = state.inputStats.lastHeartbeatAt || now;
     const elapsed = Math.max(0, now - lastHeartbeatAt);
     state.inputStats.lastHeartbeatAt = now;
     state.inputStats.lastActiveAt = Math.max(state.inputStats.lastActiveAt || 0, lastHumanInputActivityAt || 0);
-    const isTavernPageAwake = document.visibilityState !== 'hidden';
-    if (isTavernPageAwake) {
+    if (!isHidden && elapsed > 0) {
       state.inputStats.lastActiveAt = now;
       state.inputStats.pendingActiveMs += elapsed;
+      gachaStateMemoryCache.dirty = true;
     }
 
     const rewardStepMs = GACHA_ACTIVE_SECONDS_PER_FORTUNE * 1000;
@@ -65324,16 +66240,37 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         '活跃奖励',
         `活跃 ${rewardCount * GACHA_ACTIVE_SECONDS_PER_FORTUNE} 秒`,
       );
+      gachaStateMemoryCache.dirty = true;
     }
 
-    if (!saveStoredGachaStateSnapshot(state)) return;
-    updateGachaFortuneProgressDom(state);
+    const shouldPersist =
+      rewardCount > 0 ||
+      (forcePersist && gachaStateMemoryCache.dirty) ||
+      (gachaStateMemoryCache.dirty && now - gachaStateMemoryCache.lastPersistedAt >= GACHA_HEARTBEAT_PERSIST_INTERVAL_MS);
+
+    if (shouldPersist) {
+      if (!saveStoredGachaStateSnapshot(state)) return;
+    }
+
+    if (rewardCount > 0 || getGachaShopProgressContainers().length > 0) {
+      updateGachaFortuneProgressDom(state);
+    }
   };
 
   const ensureGachaHeartbeat = () => {
+    if (!gachaVisibilityListener && typeof document !== 'undefined') {
+      gachaVisibilityListener = () => {
+        if (document.visibilityState === 'hidden') {
+          flushGachaHeartbeatProgress(true);
+        } else if (gachaStateMemoryCache) {
+          gachaStateMemoryCache.state.inputStats.lastHeartbeatAt = Date.now();
+        }
+      };
+      document.addEventListener('visibilitychange', gachaVisibilityListener);
+    }
     if (gachaHeartbeatTimer) return;
     gachaHeartbeatTimer = setInterval(() => {
-      void flushGachaHeartbeatProgress(false);
+      flushGachaHeartbeatProgress(false);
     }, GACHA_ACTIVE_HEARTBEAT_MS);
   };
 
@@ -66529,6 +67466,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       currentRow: context.row,
       sourceData: context.rawData,
       sheet: context.rawData?.[context.item.tableKey],
+      skipNotify: true,
     });
     reopenInventoryItemDetail(rowIndex);
   };
@@ -68037,9 +68975,9 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     const config = getConfig();
     const headers = (tableData.headers || []).slice(1);
 
-    // [新增] 获取数据库锁定状态API
+    // [新增] 获取数据库锁定状态API（直接复用 tableData.key，避免重复整库深拷贝）
     const dbLockApi = getDbLockAPI();
-    const sheetKey = dbLockApi ? getSheetKeyByTableName(tableName) : null;
+    const sheetKey = tableData.key || (dbLockApi ? getSheetKeyByTableName(tableName) : null);
     const lockState = dbLockApi && sheetKey ? dbLockApi.getTableLockState(sheetKey) : null;
 
     // 获取当前表格的视图模式 (默认 list)
@@ -68166,16 +69104,17 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
           else if (isRowNew) rowClass = 'acu-highlight-diff';
         }
 
-        // [迁移] 计算整行锁定状态（移到外层以便卡片标题使用）
-        const cardLockRowKey = getRowKey(tableName, row, tableData.headers);
-        const cardRowIndex =
-          sheetKey && cardLockRowKey ? findRowIndexByPrimaryKey(sheetKey, tableName, cardLockRowKey) : null;
-        const isCardRowLocked = lockState && cardRowIndex !== null ? lockState.rows.includes(cardRowIndex) : false;
+        // [优化] 直接复用 realRowIdx（即 item.originalIndex，0-based 数据行索引），消除渲染循环内重复 getTableData 深拷贝
+        const cardRowIndex = realRowIdx;
+        const isCardRowLocked = lockState ? (lockState.rows?.includes(cardRowIndex) ?? false) : false;
 
-        // [新增] 计算标题列是否单独锁定（用于在标题后显示小锁图标）
+        // [新增] 计算标题列是否单独锁定或列锁锁定（用于在标题后显示小锁图标）
         // titleColIndex 是包含行号列的索引，数据库的 colIndex 不包含行号列，需要 -1
+        const isTitleColLocked =
+          lockState && titleColIndex > 0 ? (lockState.cols?.includes(titleColIndex - 1) ?? false) : false;
         const isTitleCellLocked =
-          lockState && cardRowIndex !== null ? lockState.cells.includes(`${cardRowIndex}:${titleColIndex - 1}`) : false;
+          isTitleColLocked ||
+          (lockState ? (lockState.cells?.includes(`${cardRowIndex}:${titleColIndex - 1}`) ?? false) : false);
 
         // 计算有效列数，用于网格视图末行占满处理
         const validColIndices = row.map((_, i) => i).filter(i => i > 0 && i !== titleColIndex);
@@ -68192,12 +69131,12 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
             // 清理列标题：移除括号/方括号及其内容
             const rawHeaderName = headers[cIdx - 1] || '属性' + cIdx;
 
-            // [迁移] 计算单元格锁定状态（复用外层的cardRowIndex）
+            // [迁移] 计算单元格与列锁定状态（复用外层的 cardRowIndex）
             // [修复] cIdx 是包含行号列的索引，数据库的 colIndex 不包含行号列，需要 -1
-            const isThisCellLocked =
-              lockState && cardRowIndex !== null ? lockState.cells.includes(`${cardRowIndex}:${cIdx - 1}`) : false;
-            // [改进] 整行锁定时，所有单元格都显示锁定图标
-            const isThisFieldLocked = isCardRowLocked || isThisCellLocked;
+            const isThisColLocked = lockState ? (lockState.cols?.includes(cIdx - 1) ?? false) : false;
+            const isThisCellLocked = lockState ? (lockState.cells?.includes(`${cardRowIndex}:${cIdx - 1}`) ?? false) : false;
+            // [改进] 整行锁定或整列锁定时，对应单元格均显示锁定图标
+            const isThisFieldLocked = isCardRowLocked || isThisColLocked || isThisCellLocked;
 
             const renderedCell = renderDataCardCellContent({
               rawHeaderName,
@@ -70116,23 +71055,21 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         const titleColIndex = 1;
         const realRowIdx = rowIndex;
 
-        // [新增] 获取数据库锁定状态API
+        // [优化] 直接复用 tableKey 与 rowIndex，避免重复整库深拷贝；同时补齐列锁检查
         const dbLockApi = getDbLockAPI();
-        const sheetKey = dbLockApi ? getSheetKeyByTableName(tableName) : null;
+        const sheetKey = tableKey || (dbLockApi ? getSheetKeyByTableName(tableName) : null);
         const lockState = dbLockApi && sheetKey ? dbLockApi.getTableLockState(sheetKey) : null;
 
         // [新增] 计算行锁定状态（在循环外部计算一次）
-        const lockRowKey = getRowKey(tableName, rowData, headers);
-        const dbRowIndex = sheetKey && lockRowKey ? findRowIndexByPrimaryKey(sheetKey, tableName, lockRowKey) : null;
-        const isCardRowLocked =
-          lockState && dbRowIndex !== null ? (lockState.rows?.includes(dbRowIndex) ?? false) : false;
+        const dbRowIndex = rowIndex;
+        const isCardRowLocked = lockState ? (lockState.rows?.includes(dbRowIndex) ?? false) : false;
 
-        // [新增] 计算标题列锁定状态
+        // [新增] 计算标题列锁定状态（含整列锁）
+        const isTitleColLocked = lockState ? (lockState.cols?.includes(titleColIndex - 1) ?? false) : false;
         const isTitleLocked =
           isCardRowLocked ||
-          (lockState && dbRowIndex !== null
-            ? (lockState.cells?.includes(`${dbRowIndex}:${titleColIndex - 1}`) ?? false)
-            : false);
+          isTitleColLocked ||
+          (lockState ? (lockState.cells?.includes(`${dbRowIndex}:${titleColIndex - 1}`) ?? false) : false);
 
         // 构建卡片内容（复用主表格的渲染逻辑）
         let cardBody = '';
@@ -70141,13 +71078,11 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
           const currentHeader = headers[cIdx] || '';
           if (currentHeader.includes('交互')) return; // 隐藏交互选项列
 
-          // [修复] 计算锁定状态：整行锁定或单元格锁定
+          // [修复] 计算锁定状态：整行锁定、整列锁定或单元格锁定
           // [修复] cIdx 是包含行号列的索引，数据库的 colIndex 不包含行号列，需要 -1
-          const isThisCellLocked =
-            lockState && dbRowIndex !== null
-              ? (lockState.cells?.includes(`${dbRowIndex}:${cIdx - 1}`) ?? false)
-              : false;
-          const isThisFieldLocked = isCardRowLocked || isThisCellLocked;
+          const isThisColLocked = lockState ? (lockState.cols?.includes(cIdx - 1) ?? false) : false;
+          const isThisCellLocked = lockState ? (lockState.cells?.includes(`${dbRowIndex}:${cIdx - 1}`) ?? false) : false;
+          const isThisFieldLocked = isCardRowLocked || isThisColLocked || isThisCellLocked;
 
           const renderedCell = renderDataCardCellContent({
             rawHeaderName: headers[cIdx] || '属性' + cIdx,
@@ -70626,38 +71561,47 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     const currentHeader = headers[colIdx] || '';
 
     let isFieldLocked = false;
+    let isColLocked = false;
     let hasAnyLockInRow = false;
     let rowIndex = -1;
     let sheetKey = '';
 
     const api = getDbLockAPI();
     if (api && lockRowKey) {
-      sheetKey = getSheetKeyByTableName(tableName);
+      sheetKey = tableKey || getSheetKeyByTableName(tableName) || '';
       if (sheetKey) {
-        rowIndex = findRowIndexByPrimaryKey(sheetKey, tableName, lockRowKey);
+        rowIndex =
+          Number.isInteger(rowIdx) && rowIdx >= 0
+            ? rowIdx
+            : (findRowIndexByPrimaryKey(sheetKey, tableName, lockRowKey) ?? -1);
         if (rowIndex !== null && rowIndex !== -1) {
           const lockState = api.getTableLockState(sheetKey);
           if (lockState) {
             // 检查行锁定
             hasAnyLockInRow = lockState.rows?.includes(rowIndex) ?? false;
-            // 检查单元格锁定
+            // 检查列锁定与单元格锁定
             // [修复] colIdx 是包含行号列的索引，数据库的 colIndex 不包含行号列，需要 -1
-            const cellKey = `${rowIndex}:${colIdx - 1}`;
+            const dbColIdxForLock = colIdx - 1;
+            isColLocked = dbColIdxForLock >= 0 && (lockState.cols?.includes(dbColIdxForLock) ?? false);
+            const cellKey = `${rowIndex}:${dbColIdxForLock}`;
             isFieldLocked = lockState.cells?.includes(cellKey) ?? false;
           }
         } else {
           console.warn('[DICE] 找不到表格的 rowIndex');
           isFieldLocked = false;
+          isColLocked = false;
           hasAnyLockInRow = false;
         }
       } else {
         console.warn('[DICE] 找不到表格的 sheetKey');
         isFieldLocked = false;
+        isColLocked = false;
         hasAnyLockInRow = false;
       }
     } else {
       if (!api) console.warn('[DICE] 数据库 API 不可用');
       isFieldLocked = false;
+      isColLocked = false;
       hasAnyLockInRow = false;
     }
 
@@ -70673,6 +71617,11 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       } else {
         lockMenuHtml +=
           '<button type="button" class="acu-cell-menu-item" id="act-lock-field"><i class="fa-solid fa-lock"></i> 锁定此单元格</button>';
+      }
+
+      if (isColLocked) {
+        lockMenuHtml +=
+          '<button type="button" class="acu-cell-menu-item" id="act-unlock-col"><i class="fa-solid fa-unlock"></i> 解锁此列</button>';
       }
 
       // 整行锁定选项：行中有任意锁定时显示"解锁整行"，否则显示"锁定整行"
@@ -70772,6 +71721,18 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         } else {
           console.warn('[DICE] 数据库API不可用或索引转换失败，无法解锁单元格');
         }
+      }
+      closeAll();
+    });
+
+    // 解锁整列
+    menu.find('#act-unlock-col').click(e => {
+      e.stopPropagation();
+      if (api && typeof api.lockTableCol === 'function' && sheetKey && dbColIndex >= 0) {
+        api.lockTableCol(sheetKey, dbColIndex, false);
+        renderInterface();
+      } else {
+        console.warn('[DICE] 数据库 API 不支持 lockTableCol 或索引无效，无法解锁此列');
       }
       closeAll();
     });
@@ -70988,6 +71949,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
             currentRow,
             sourceData: rawData,
             sheet: currentEntry?.sheet,
+            skipNotify: true,
           });
         } catch (e) {
           console.error('[DICE]ACU 撤销保存失败:', e);
@@ -71183,6 +72145,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
             currentRow,
             sourceData: rawData,
             sheet: entry?.sheet,
+            skipNotify: true,
           });
         } catch (e) {
           console.error('[DICE]ACU 单元格保存失败:', e);
@@ -71461,6 +72424,8 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       keysToRemove.forEach(key => diceStorage.removeItem(key));
 
       if (keysToRemove.length > 0) {
+        invalidateGachaStateMemoryCache();
+        Store.invalidate();
         console.info(`[DICE] 已清理 ${keysToRemove.length} 个旧锁定数据键`);
       }
     })();
@@ -71533,6 +72498,9 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
       if (!window._acuBoundChatChangeHandler) {
         window._acuBoundChatChangeHandler = () => {
           console.info('[DICE]聊天切换事件触发，清理缓存并重新渲染');
+          flushGachaHeartbeatProgress(true);
+          invalidateGachaStateMemoryCache();
+          const previousFingerprint = createSheetDataFingerprint(cachedRawData);
           cachedRawData = null;
           tablePageStates = {};
           automaticGrowthEpoch += 1;
@@ -71551,7 +72519,8 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
             console.warn('[DICE]清除变量面板缓存失败:', e);
           }
           setTimeout(renderInterface, 500);
-          startChatDataSync();
+          setTimeout(() => hideDiceResultsInUserMessages({ fullScan: true }), 600);
+          startChatDataSync({ previousFingerprint });
           scheduleDialogueIndentRender();
           scheduleCharacterDiceProfileDetection(900);
         };
@@ -71644,9 +72613,9 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
                   lastChild.addClass('acu-dice-result-revealing');
                 }
 
-                // 步骤2：使用RAF在下一帧快速执行隐藏逻辑
+                // 步骤2：使用RAF在下一帧快速执行增量隐藏逻辑（仅扫描尾窗，避免 0..N 全聊天扫描）
                 requestAnimationFrame(() => {
-                  hideDiceResultsInUserMessages();
+                  hideDiceResultsInUserMessages({ fullScan: false });
 
                   // 步骤3：隐藏完成后移除遮罩，触发揭示动画
                   requestAnimationFrame(() => {
@@ -71718,8 +72687,29 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     };
     loop();
 
+    const optionHideCleanupFns: Array<() => void> = [];
+    const cleanupOptionHideListeners = () => {
+      while (optionHideCleanupFns.length > 0) {
+        const fn = optionHideCleanupFns.pop();
+        try {
+          fn?.();
+        } catch (e) {
+          console.warn('[DICE]清理事件监听失败:', e);
+        }
+      }
+      if (sendTextareaMutationRaf !== null) {
+        cancelAnimationFrame(sendTextareaMutationRaf);
+        sendTextareaMutationRaf = null;
+      }
+      if (sendTextareaMutationObserver) {
+        sendTextareaMutationObserver.disconnect();
+        sendTextareaMutationObserver = null;
+      }
+    };
+
     // [新增] 监听用户发送消息 - 隐藏选项面板（选项已过时）
     const setupOptionHideListener = () => {
+      cleanupOptionHideListeners();
       const { $ } = getCore();
       const hideOptionPanel = () => {
         optionPanelVisible = false;
@@ -71977,6 +72967,11 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
           sendButton.addEventListener('click', onSendCapture, true);
           sendButton.addEventListener('pointerup', onSendCapture, true);
           sendButton.addEventListener('touchend', onSendCapture, true);
+          optionHideCleanupFns.push(() => {
+            sendButton.removeEventListener('click', onSendCapture, true);
+            sendButton.removeEventListener('pointerup', onSendCapture, true);
+            sendButton.removeEventListener('touchend', onSendCapture, true);
+          });
         }
 
         // 监听发送按钮点击（jQuery方式作为备用）
@@ -72005,15 +73000,42 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
             restoreDiceResultBeforeSend();
           });
 
-        // [新增] 监听输入框的创建/替换，重新拦截新的输入框
-        const observer = new MutationObserver(() => {
-          const $ta = $('#send_textarea');
-          if ($ta.length && !$ta[0]._acuValueIntercepted) {
+        optionHideCleanupFns.push(() => {
+          $(document).off('click.acu_restore_dice', '#send_but');
+          $(document).off('keydown.acu_restore_dice', '#send_textarea');
+        });
+
+        // [优化] 监听输入框的创建/替换：过滤 #chat/.acu-wrapper、合并至 rAF，目标已绑定时直接跳过并在 pagehide 断连
+        if (sendTextareaMutationObserver) {
+          sendTextareaMutationObserver.disconnect();
+          sendTextareaMutationObserver = null;
+        }
+        const checkSendTextareaBinding = () => {
+          sendTextareaMutationRaf = null;
+          const ta = document.getElementById('send_textarea') as
+            | (AcuDiceTextareaElement & { _acuHumanInputBound?: boolean })
+            | null;
+          if (!ta) return;
+          if (!ta._acuValueIntercepted) {
             interceptTextareaValue();
           }
-          if ($ta.length) bindHumanInputTracking();
+          if (!ta._acuHumanInputBound) {
+            bindHumanInputTracking();
+          }
+        };
+        sendTextareaMutationObserver = new MutationObserver(mutations => {
+          if (!hasRelevantHostAnchorMutation(mutations)) return;
+          const existingTa = document.getElementById('send_textarea') as
+            | (AcuDiceTextareaElement & { _acuHumanInputBound?: boolean })
+            | null;
+          if (existingTa && existingTa._acuValueIntercepted && existingTa._acuHumanInputBound) return;
+          if (sendTextareaMutationRaf !== null) return;
+          sendTextareaMutationRaf = requestAnimationFrame(checkSendTextareaBinding);
         });
-        observer.observe(document.body, { childList: true, subtree: true });
+        const observeRoot = document.getElementById('form_sheld') || document.body;
+        if (observeRoot) {
+          sendTextareaMutationObserver.observe(observeRoot, { childList: true, subtree: true });
+        }
       };
 
       const installCrazyGenerateHook = () => {
@@ -72077,38 +73099,44 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         rootWindow.__acuCrazyGenerateHookInstalled = true;
       };
 
-      // [优化] 统一事件注册逻辑 (优先 ST 原生 -> 降级到全局)
+      // [优化] 统一事件注册逻辑 (优先 ST 原生 -> 降级到全局)，全部使用具名处理器并登记至 pagehide 清理
       const ST = window.SillyTavern || window.parent?.SillyTavern;
-      // 获取事件名，兼容不同版本
       const evtName =
         ST?.eventTypes?.MESSAGE_SENT || (window.tavern_events ? window.tavern_events.MESSAGE_SENT : 'message_sent');
+      const handleMessageSentPostProcess = async messageId => {
+        // 同步注入疯狂模式到用户消息（确保在 GENERATION_AFTER_COMMANDS 之前完成）
+        syncInjectCrazyToMessage(messageId);
+        await settleAutomaticGrowthForMessage(messageId);
+
+        void settleGachaFortuneForMessage(messageId);
+        try {
+          // [新增] 执行待处理的检定后果
+          await processPendingEffectRuns(messageId);
+        } catch (error) {
+          console.warn('[DICE][GACHA] MESSAGE_SENT 后果执行异常，骰运结算仍会继续:', error);
+        } finally {
+          void settleGachaFortuneForMessage(messageId);
+        }
+
+        // 延迟执行增量隐藏（仅处理刚发送的消息尾窗，避免全聊天 0..N 扫描）
+        const diceCfg = getDiceConfig();
+        if (diceCfg && diceCfg.hideDiceResultInChat) {
+          setTimeout(() => {
+            hideDiceResultsInUserMessages({ fullScan: false, messageId });
+          }, 300);
+        }
+      };
+      const handleAfterCommands = (type, params, dryRun) => {
+        applyCrazyModeToPrompt(type, params, dryRun);
+      };
 
       // 1. 优先使用 ST.eventSource (官方标准)
       if (ST?.eventSource) {
         ST.eventSource.on(evtName, hideOptionPanel);
-        // [新增] 同时监听消息发送事件，应用投骰结果隐藏
-        ST.eventSource.on(evtName, async messageId => {
-          // 同步注入疯狂模式到用户消息（确保在 GENERATION_AFTER_COMMANDS 之前完成）
-          syncInjectCrazyToMessage(messageId);
-          await settleAutomaticGrowthForMessage(messageId);
-
-          void settleGachaFortuneForMessage(messageId);
-          try {
-            // [新增] 执行待处理的检定后果
-            await processPendingEffectRuns(messageId);
-          } catch (error) {
-            console.warn('[DICE][GACHA] MESSAGE_SENT 后果执行异常，骰运结算仍会继续:', error);
-          } finally {
-            void settleGachaFortuneForMessage(messageId);
-          }
-
-          // 延迟执行，确保消息已渲染到DOM
-          const diceCfg = getDiceConfig();
-          if (diceCfg && diceCfg.hideDiceResultInChat) {
-            setTimeout(() => {
-              hideDiceResultsInUserMessages();
-            }, 300);
-          }
+        ST.eventSource.on(evtName, handleMessageSentPostProcess);
+        optionHideCleanupFns.push(() => {
+          ST.eventSource.removeListener?.(evtName, hideOptionPanel);
+          ST.eventSource.removeListener?.(evtName, handleMessageSentPostProcess);
         });
 
         // [新增] 在 GENERATION_AFTER_COMMANDS 中注入（影响剧情推进接收内容）
@@ -72116,8 +73144,9 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
           ST?.eventTypes?.GENERATION_AFTER_COMMANDS ||
           (window.tavern_events ? window.tavern_events.GENERATION_AFTER_COMMANDS : 'GENERATION_AFTER_COMMANDS');
         if (afterCommandsEvtName) {
-          ST.eventSource.on(afterCommandsEvtName, (type, params, dryRun) => {
-            applyCrazyModeToPrompt(type, params, dryRun);
+          ST.eventSource.on(afterCommandsEvtName, handleAfterCommands);
+          optionHideCleanupFns.push(() => {
+            ST.eventSource.removeListener?.(afterCommandsEvtName, handleAfterCommands);
           });
         }
 
@@ -72128,29 +73157,13 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
 
       // 2. 降级尝试全局 eventOn (TavernHelper 或旧版环境)
       if (typeof window.eventOn === 'function') {
+        const globalEventOff = window.eventOff || window.parent?.eventOff;
         window.eventOn(evtName, hideOptionPanel);
-        // [新增] 同时监听消息发送事件，应用投骰结果隐藏
-        window.eventOn(evtName, async messageId => {
-          // 同步注入疯狂模式到用户消息（确保在 GENERATION_AFTER_COMMANDS 之前完成）
-          syncInjectCrazyToMessage(messageId);
-          await settleAutomaticGrowthForMessage(messageId);
-
-          void settleGachaFortuneForMessage(messageId);
-          try {
-            // [新增] 执行待处理的检定后果
-            await processPendingEffectRuns(messageId);
-          } catch (error) {
-            console.warn('[DICE][GACHA] MESSAGE_SENT 后果执行异常，骰运结算仍会继续:', error);
-          } finally {
-            void settleGachaFortuneForMessage(messageId);
-          }
-
-          // 延迟执行，确保消息已渲染到DOM
-          const diceCfg = getDiceConfig();
-          if (diceCfg && diceCfg.hideDiceResultInChat) {
-            setTimeout(() => {
-              hideDiceResultsInUserMessages();
-            }, 300);
+        window.eventOn(evtName, handleMessageSentPostProcess);
+        optionHideCleanupFns.push(() => {
+          if (typeof globalEventOff === 'function') {
+            globalEventOff(evtName, hideOptionPanel);
+            globalEventOff(evtName, handleMessageSentPostProcess);
           }
         });
 
@@ -72158,8 +73171,11 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         const afterCommandsEvtName = window.tavern_events
           ? window.tavern_events.GENERATION_AFTER_COMMANDS
           : 'GENERATION_AFTER_COMMANDS';
-        window.eventOn(afterCommandsEvtName, (type, params, dryRun) => {
-          applyCrazyModeToPrompt(type, params, dryRun);
+        window.eventOn(afterCommandsEvtName, handleAfterCommands);
+        optionHideCleanupFns.push(() => {
+          if (typeof globalEventOff === 'function') {
+            globalEventOff(afterCommandsEvtName, handleAfterCommands);
+          }
         });
 
         installCrazyGenerateHook();
@@ -72169,10 +73185,10 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     };
 
     // 延迟执行，确保酒馆助手已加载
-    setTimeout(setupOptionHideListener, 2000);
+    const optionHideInitTimer = setTimeout(setupOptionHideListener, 2000);
 
     // [新增] 立即尝试拦截输入框（如果已经存在）
-    setTimeout(() => {
+    const initialInputHookTimer = setTimeout(() => {
       interceptTextareaValue();
       bindHumanInputTracking();
       ensureGachaHeartbeat();
@@ -72180,22 +73196,24 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
 
     scheduleCharacterDiceProfileDetection(1500);
 
-    // [新增] 监听ERA变量更新，自动刷新变量面板
+    // [新增] 监听ERA变量更新，自动刷新变量面板（具名函数，便于 pagehide 清理）
     const eventOn = window.eventOn || window.parent?.eventOn;
-    if (typeof eventOn === 'function') {
-      eventOn('era:writeDone', detail => {
-        // 清除 ERA 缓存
-        if (typeof MvuModule === 'object' && typeof MvuModule.clearCache === 'function') {
-          MvuModule.clearCache();
-        }
+    const eventOff = window.eventOff || window.parent?.eventOff;
+    const handleEraWriteDone = _detail => {
+      // 清除 ERA 缓存
+      if (typeof MvuModule === 'object' && typeof MvuModule.clearCache === 'function') {
+        MvuModule.clearCache();
+      }
 
-        // 如果当前检测到的是ERA数据，自动刷新面板
-        const mode = MvuModule.detectMode();
-        if (mode === 'era' && getActiveTabState() === MvuModule.MODULE_ID) {
-          console.log('[DICE]ERA变量已更新，自动刷新面板');
-          renderInterface();
-        }
-      });
+      // 如果当前检测到的是ERA数据，自动刷新面板
+      const mode = MvuModule.detectMode();
+      if (mode === 'era' && getActiveTabState() === MvuModule.MODULE_ID) {
+        console.log('[DICE]ERA变量已更新，自动刷新面板');
+        renderInterface();
+      }
+    };
+    if (typeof eventOn === 'function') {
+      eventOn('era:writeDone', handleEraWriteDone);
     } else {
       console.warn('[DICE]无法监听 ERA 事件，eventOn 不可用');
     }
@@ -72204,6 +73222,27 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
     $(window)
       .off('beforeunload.acu pagehide.acu')
       .on('beforeunload.acu pagehide.acu', () => {
+        clearTimeout(optionHideInitTimer);
+        clearTimeout(initialInputHookTimer);
+        if (UpdateController._validationTimer !== null) {
+          clearTimeout(UpdateController._validationTimer);
+          UpdateController._validationTimer = null;
+        }
+        cleanupOptionHideListeners();
+        if (typeof eventOff === 'function') {
+          try {
+            eventOff('era:writeDone', handleEraWriteDone);
+          } catch {
+            // 忽略卸载期事件注销异常
+          }
+        }
+        if (gachaVisibilityListener && typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', gachaVisibilityListener);
+          gachaVisibilityListener = null;
+        }
+        clearFixedWrapperBoundsListeners();
+        clearViewportBoundsListeners();
+        clearFloatingCollapseBoundsListeners();
         scriptUpdater.dispose();
         reviewSnapshotDisposed = true;
         void reviewSnapshotStore.close();
@@ -72215,7 +73254,7 @@ $opponent $oppAttrName：$oppFormula=$oppRoll，判定 $oppConditionExpr？$oppJ
         automaticGrowthEpoch += 1;
         automaticGrowthTracker.clear();
         try {
-          void flushGachaHeartbeatProgress(true);
+          flushGachaHeartbeatProgress(true);
           if (gachaHeartbeatTimer) {
             clearInterval(gachaHeartbeatTimer);
             gachaHeartbeatTimer = null;

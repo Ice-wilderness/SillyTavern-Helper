@@ -1,9 +1,22 @@
+export type DatabaseTableUpdateMeta = {
+  persisted?: boolean;
+};
+
+export type DatabaseTableUpdateCallback = (
+  tableData?: unknown,
+  meta?: DatabaseTableUpdateMeta,
+  ...rest: unknown[]
+) => void;
+
+export type DatabaseFillStartCallback = (...args: unknown[]) => void;
+
 type DatabaseCallback = (...args: unknown[]) => void;
-type DatabaseCallbackApi = {
-  registerTableUpdateCallback: (callback: DatabaseCallback) => void;
-  unregisterTableUpdateCallback?: (callback: DatabaseCallback) => void;
-  registerTableFillStartCallback?: (callback: DatabaseCallback) => void;
-  unregisterTableFillStartCallback?: (callback: DatabaseCallback) => void;
+
+export type DatabaseCallbackApi = {
+  registerTableUpdateCallback: (callback: DatabaseTableUpdateCallback) => void;
+  unregisterTableUpdateCallback?: (callback: DatabaseTableUpdateCallback) => void;
+  registerTableFillStartCallback?: (callback: DatabaseFillStartCallback) => void;
+  unregisterTableFillStartCallback?: (callback: DatabaseFillStartCallback) => void;
 };
 
 export const describeDatabaseCallbackError = (error: unknown): Record<string, string> => {
@@ -22,8 +35,8 @@ export const describeDatabaseCallbackError = (error: unknown): Record<string, st
 export function subscribeDatabaseUpdates(
   api: DatabaseCallbackApi,
   handlers: {
-    onUpdate: DatabaseCallback;
-    onFillStart: DatabaseCallback;
+    onUpdate: DatabaseTableUpdateCallback;
+    onFillStart: DatabaseFillStartCallback;
     onError: (error: unknown, phase: 'table_update' | 'table_fill_start' | 'unsubscribe') => void;
   },
 ): { dispose: () => void } {
@@ -36,9 +49,18 @@ export function subscribeDatabaseUpdates(
       handlers.onError(error, phase);
     }
   };
-  // 稳定的订阅函数转发到最新处理器，允许属性生成期间临时暂停刷新。
-  function handleUpdate(...args: unknown[]) {
-    invoke('table_update', handlers.onUpdate, args);
+  // 稳定的订阅函数转发到最新处理器，允许属性生成期间临时暂停刷新，
+  // 同时完整透传新版数据库的 (tableData, { persisted }) 等参数。
+  function handleUpdate(tableData?: unknown, meta?: DatabaseTableUpdateMeta, ...rest: unknown[]) {
+    const args: unknown[] =
+      rest.length > 0
+        ? [tableData, meta, ...rest]
+        : meta !== undefined
+          ? [tableData, meta]
+          : tableData !== undefined
+            ? [tableData]
+            : [];
+    invoke('table_update', handlers.onUpdate as DatabaseCallback, args);
   }
   function handleFillStart(...args: unknown[]) {
     invoke('table_fill_start', handlers.onFillStart, args);
@@ -49,11 +71,12 @@ export function subscribeDatabaseUpdates(
     dispose() {
       if (disposed) return;
       disposed = true;
-      // naiv1.2.9 没有公开取消填表开始回调的接口，disposed 同样使其失效。
-      for (const [unsubscribe, callback] of [
-        [api.unregisterTableUpdateCallback, handleUpdate],
+      // 新版数据库（3.1.0+）已公开 unregisterTableFillStartCallback；旧版（如 naiv1.2.9）缺失时仍由 disposed 阻断执行。
+      const unsubscribes: Array<[((callback: DatabaseCallback) => void) | undefined, DatabaseCallback]> = [
+        [api.unregisterTableUpdateCallback as ((callback: DatabaseCallback) => void) | undefined, handleUpdate as DatabaseCallback],
         [api.unregisterTableFillStartCallback, handleFillStart],
-      ] as const) {
+      ];
+      for (const [unsubscribe, callback] of unsubscribes) {
         try {
           unsubscribe?.call(api, callback);
         } catch (error) {

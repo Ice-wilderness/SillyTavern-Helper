@@ -463,6 +463,62 @@ const getConfiguredConfigSeverity = (
 const getConfiguredMateSeverity = (preset: TableTemplateRequirementPreset): TemplateInspectionSeverity =>
   normalizeSeverity(preset.requirementLevels?.defaults?.mate, 'info');
 
+const getSheetTableAliases = (sheet: Record<string, unknown>): string[] => {
+  const sourceData = isRecord(sheet.sourceData) ? sheet.sourceData : null;
+  const rawAliases = sourceData?.tableAliases;
+  if (!Array.isArray(rawAliases)) return [];
+  const aliases: string[] = [];
+  rawAliases.forEach(item => {
+    const normalized = normalizeTemplateText(item);
+    if (normalized && !aliases.includes(normalized)) aliases.push(normalized);
+  });
+  return aliases;
+};
+
+const getSheetColumnAliasesMap = (sheet: Record<string, unknown> | undefined): Record<string, string[]> => {
+  if (!sheet || !isRecord(sheet.sourceData)) return {};
+  const raw = sheet.sourceData.columnAliases;
+  if (!isRecord(raw)) return {};
+  const result: Record<string, string[]> = {};
+  Object.entries(raw).forEach(([physicalName, aliases]) => {
+    const normalizedKey = toSafeString(physicalName);
+    if (!normalizedKey || !Array.isArray(aliases)) return;
+    const normalizedAliases = aliases.map(alias => toSafeString(alias)).filter(Boolean);
+    if (normalizedAliases.length > 0) result[normalizedKey] = normalizedAliases;
+  });
+  return result;
+};
+
+const isHeaderCoveredByColumnAliases = (
+  targetHeaders: string[],
+  requirementHeader: string,
+  targetSheet?: Record<string, unknown>,
+): boolean => {
+  if (!targetSheet) return false;
+  const columnAliases = getSheetColumnAliasesMap(targetSheet);
+  const aliasEntries = Object.entries(columnAliases);
+  if (aliasEntries.length === 0) return false;
+
+  const targetDdl = isRecord(targetSheet.sourceData) ? targetSheet.sourceData.ddl : undefined;
+  const ddlColumns = targetDdl ? parseDdlColumns(targetDdl) : [];
+
+  return aliasEntries.some(([physicalName, aliases]) => {
+    const claimsRequirement = aliases.some(alias => headersEquivalent(alias, requirementHeader));
+    if (!claimsRequirement) return false;
+    // 只有该物理列确实对应当前表中的某一现存表头时，才认为历史别名已合法继承。
+    if (targetHeaders.some(header => headersEquivalent(header, physicalName))) return true;
+    const matchedDdlColumn = ddlColumns.find(
+      column => column.sqlName.toLowerCase() === physicalName.toLowerCase(),
+    );
+    if (!matchedDdlColumn) return false;
+    return targetHeaders.some(
+      header =>
+        getDdlColumnCommentAliases(matchedDdlColumn.comment).some(alias => headersEquivalent(alias, header)) ||
+        headersEquivalent(matchedDdlColumn.sqlName, header),
+    );
+  });
+};
+
 const findMatchingSheetEntry = (
   targetTemplate: unknown,
   requirementKey: string,
@@ -492,27 +548,68 @@ const findMatchingSheetMatch = (
   }
 
   const requirementName = normalizeTemplateText(requirementSheet.name);
-  if (!requirementName) return { entry: null, ambiguous: false, reasons: [] };
-  const byName = entries.filter(entry => normalizeTemplateText(entry.sheet.name) === requirementName);
-  const compatibleByName = requirementSqlName
-    ? byName.filter(entry => {
-        const sqlName = getSheetSqlTableName(entry.sheet);
-        return sqlName === requirementSqlName;
-      })
-    : byName;
-  if (compatibleByName.length === 1) return { entry: compatibleByName[0], ambiguous: false, reasons: [] };
-  if (compatibleByName.length > 1) {
-    return {
-      entry: null,
-      ambiguous: true,
-      reasons: [`有 ${compatibleByName.length} 张表使用显示名 ${toSafeString(requirementSheet.name)}`],
-    };
+  if (requirementName) {
+    const byName = entries.filter(entry => normalizeTemplateText(entry.sheet.name) === requirementName);
+    const compatibleByName = requirementSqlName
+      ? byName.filter(entry => {
+          const sqlName = getSheetSqlTableName(entry.sheet);
+          return sqlName === requirementSqlName;
+        })
+      : byName;
+    if (compatibleByName.length === 1) return { entry: compatibleByName[0], ambiguous: false, reasons: [] };
+    if (compatibleByName.length > 1) {
+      return {
+        entry: null,
+        ambiguous: true,
+        reasons: [`有 ${compatibleByName.length} 张表使用显示名 ${toSafeString(requirementSheet.name)}`],
+      };
+    }
+  }
+
+  // 兼容新版数据库模板协调器写入的 sourceData.tableAliases 历史表身份声明。
+  const requirementIdentities = new Set<string>(
+    [
+      normalizeTemplateText(requirementKey),
+      requirementName,
+      normalizeTemplateText(requirementSqlName),
+      ...getSheetTableAliases(requirementSheet),
+    ].filter(Boolean),
+  );
+  if (requirementIdentities.size > 0) {
+    const byAlias = entries.filter(entry => {
+      const targetAliases = getSheetTableAliases(entry.sheet);
+      const targetIdentities = [
+        normalizeTemplateText(entry.key),
+        normalizeTemplateText(entry.sheet.name),
+        normalizeTemplateText(getSheetSqlTableName(entry.sheet)),
+      ].filter(Boolean);
+      const targetClaimsRequirement = targetAliases.some(alias => requirementIdentities.has(alias));
+      const requirementAliases = getSheetTableAliases(requirementSheet);
+      const requirementClaimsTarget = requirementAliases.some(alias => targetIdentities.includes(alias));
+      return targetClaimsRequirement || requirementClaimsTarget;
+    });
+    if (byAlias.length === 1) return { entry: byAlias[0], ambiguous: false, reasons: [] };
+    if (byAlias.length > 1) {
+      return {
+        entry: null,
+        ambiguous: true,
+        reasons: [`有 ${byAlias.length} 张表通过 tableAliases 匹配到 ${toSafeString(requirementSheet.name || requirementKey)}`],
+      };
+    }
   }
   return { entry: null, ambiguous: false, reasons: [] };
 };
 
-const getMissingHeaders = (targetHeaders: string[], requirementHeaders: string[]): string[] =>
-  requirementHeaders.filter(header => !targetHeaders.some(targetHeader => headersEquivalent(targetHeader, header)));
+const getMissingHeaders = (
+  targetHeaders: string[],
+  requirementHeaders: string[],
+  targetSheet?: Record<string, unknown>,
+): string[] =>
+  requirementHeaders.filter(
+    header =>
+      !targetHeaders.some(targetHeader => headersEquivalent(targetHeader, header)) &&
+      !isHeaderCoveredByColumnAliases(targetHeaders, header, targetSheet),
+  );
 
 const getDuplicateHeaders = (headers: string[]): string[] => {
   const seen = new Map<string, string>();
@@ -1036,7 +1133,7 @@ export const inspectTableTemplateWithPreset = (
         }),
       );
     }
-    const missingHeaders = getMissingHeaders(matchedSheet.headers, requirementInspectionSheet.headers);
+    const missingHeaders = getMissingHeaders(matchedSheet.headers, requirementInspectionSheet.headers, matchedSheet.raw);
     if (missingHeaders.length > 0) {
       const missingFirstColumn = missingHeaders.some(header => isRowIdHeader(header));
       const severity = maxSeverity(
@@ -1527,11 +1624,42 @@ const pushUniqueManualIssue = (manualIssues: string[], issue: string): void => {
   }
 };
 
-const sanitizeAddedSheet = (sheet: Record<string, unknown>): Record<string, unknown> => {
+const ensureLeadingRowIdOnSheetContent = (content: unknown[]): unknown[][] => {
+  const rawHeaderRow = Array.isArray(content[0]) ? cloneTemplateValue(content[0]) : [];
+  const dataRows = content.slice(1).filter((row): row is unknown[] => Array.isArray(row)).map(row => cloneTemplateValue(row));
+  const rowIdIndexes: number[] = [];
+  rawHeaderRow.forEach((header, index) => {
+    if (isRowIdHeader(header)) rowIdIndexes.push(index);
+  });
+
+  if (rowIdIndexes.length === 1 && rowIdIndexes[0] === 0) {
+    const normalizedHeaderRow = ['row_id', ...rawHeaderRow.slice(1)];
+    return [normalizedHeaderRow, ...dataRows];
+  }
+
+  const keptIndices = rawHeaderRow
+    .map((_, index) => index)
+    .filter(index => !rowIdIndexes.includes(index));
+  const normalizedHeaderRow = ['row_id', ...keptIndices.map(index => rawHeaderRow[index])];
+  const primaryRowIdSourceIndex = rowIdIndexes.length > 0 ? rowIdIndexes[0] : -1;
+  const normalizedDataRows = dataRows.map((row, rowOffset) => {
+    const existingRowId =
+      primaryRowIdSourceIndex >= 0 && row[primaryRowIdSourceIndex] !== undefined && row[primaryRowIdSourceIndex] !== null && String(row[primaryRowIdSourceIndex]).trim() !== ''
+        ? row[primaryRowIdSourceIndex]
+        : String(rowOffset + 1);
+    return [existingRowId, ...keptIndices.map(index => (index < row.length ? row[index] : ''))];
+  });
+  return [normalizedHeaderRow, ...normalizedDataRows];
+};
+
+const sanitizeAddedSheet = (sheet: Record<string, unknown>, assignedKey?: string): Record<string, unknown> => {
   const cloned = cloneTemplateValue(sheet);
   const content = Array.isArray(cloned.content) ? cloned.content : [];
-  const headerRow = Array.isArray(content[0]) ? cloneTemplateValue(content[0]) : ['row_id'];
-  cloned.content = [headerRow];
+  const normalizedContent = ensureLeadingRowIdOnSheetContent(content.slice(0, 1));
+  cloned.content = [normalizedContent[0]];
+  if (assignedKey) {
+    cloned.uid = assignedKey;
+  }
   return cloned;
 };
 
@@ -1566,7 +1694,7 @@ export const buildTableTemplateAppendRepairPlan = (
 
     if (!matchedEntry) {
       const key = uniqueSheetKey(repairedTemplate, requirementKey);
-      const newSheet = sanitizeAddedSheet(requirementSheet);
+      const newSheet = sanitizeAddedSheet(requirementSheet, key);
       newSheet[TEMPLATE_ORDER_FIELD] = getNextOrderNo(repairedTemplate);
       repairedTemplate[key] = newSheet;
       actions.push(`追加${formatSheetName(toSafeString(requirementSheet.name || key))}表`);
@@ -1602,7 +1730,7 @@ export const buildTableTemplateAppendRepairPlan = (
     }
 
     const targetHeaders = getSheetHeaders(targetSheet);
-    const missingHeaders = getMissingHeaders(targetHeaders, requirementHeaders);
+    const missingHeaders = getMissingHeaders(targetHeaders, requirementHeaders, targetSheet);
     const appendableMissingHeaders = missingHeaders.filter(header => !isRowIdHeader(header));
     if (missingHeaders.some(header => isRowIdHeader(header))) {
       manualIssues.push(`${formatSheetName(toSafeString(targetSheet.name || matchedEntry.key))}缺少行号首列，需要手动把“行号”放在第一列。`);

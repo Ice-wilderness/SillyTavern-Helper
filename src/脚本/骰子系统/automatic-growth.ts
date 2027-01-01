@@ -40,6 +40,13 @@ export function rollAttributeGrowth(value: number, rollDie: (sides: number) => n
   return result;
 }
 
+const CHECK_RESULT_BLOCK_PATTERN = /<meta:检定结果>[\s\S]*?<\/meta:检定结果>/gi;
+const WHITESPACE_COLLAPSE_PATTERN = /\s+/g;
+
+type StagedGrowthCheck = PendingGrowthCheck & {
+  parsedBlocks: readonly string[];
+};
+
 /** 只暂存本脚本生成的检定；用户楼层实际保留的最后一次同属性检定才可结算。 */
 export function createSentGrowthTracker(options: {
   normalizeText: (text: string) => string;
@@ -48,10 +55,10 @@ export function createSentGrowthTracker(options: {
   diagnose?: (message: string, details: Record<string, unknown>) => void;
 }) {
   let context: string | null = null;
-  let pending: PendingGrowthCheck[] = [];
-  const blocks = (text: string) =>
-    (options.normalizeText(text).match(/<meta:检定结果>[\s\S]*?<\/meta:检定结果>/gi) || []).map(block =>
-      block.replace(/\s+/g, ' ').trim(),
+  let pending: StagedGrowthCheck[] = [];
+  const blocks = (text: string): string[] =>
+    (options.normalizeText(text).match(CHECK_RESULT_BLOCK_PATTERN) || []).map(block =>
+      block.replace(WHITESPACE_COLLAPSE_PATTERN, ' ').trim(),
     );
 
   return {
@@ -66,14 +73,18 @@ export function createSentGrowthTracker(options: {
       }
       const visibleBlocks = new Set(blocks(composerText));
       // 被重投覆盖或从输入框删除的结果不能留到后续楼层结算。
-      pending = pending.filter(item => blocks(item.resultText).every(block => visibleBlocks.has(block)));
+      pending = pending.filter(item => item.parsedBlocks.every(block => visibleBlocks.has(block)));
       if (!check.id || pending.some(item => item.id === check.id)) return false;
       const resultBlocks = blocks(check.resultText);
       if (resultBlocks.length === 0 || !resultBlocks.every(block => visibleBlocks.has(block))) {
         options.diagnose?.('未暂存：输入框没有保留完整检定结果', { checkId: check.id });
         return false;
       }
-      pending.push({ ...check, candidates: check.candidates.map(candidate => ({ ...candidate })) });
+      pending.push({
+        ...check,
+        candidates: check.candidates.map(candidate => ({ ...candidate })),
+        parsedBlocks: resultBlocks,
+      });
       if (pending.length > 200) pending.shift();
       options.diagnose?.('已暂存，等待实际发送', { checkId: check.id, pending: pending.length });
       return true;
@@ -82,11 +93,19 @@ export function createSentGrowthTracker(options: {
       const checks = context === contextId ? pending : [];
       pending = [];
       const sentBlocks = blocks(sentText);
-      const retained = checks.filter(item => blocks(item.resultText).every(block => sentBlocks.includes(block)));
+      const sentBlockSet = new Set(sentBlocks);
+      const retained = checks.filter(item => item.parsedBlocks.every(block => sentBlockSet.has(block)));
+      // 同一块对应多次暂存时取后一次；按 O(1) 映射替代每块反向遍历与重复正则解析。
+      const latestCheckByBlock = new Map<string, StagedGrowthCheck>();
+      for (const item of retained) {
+        for (const block of item.parsedBlocks) {
+          latestCheckByBlock.set(block, item);
+        }
+      }
       const selected = new Map<string, GrowthCandidate>();
       // 按最终楼层中的顺序覆盖；同属性最后一次是失败时，不奖励此前的成功。
       for (const block of sentBlocks) {
-        const check = [...retained].reverse().find(item => blocks(item.resultText).includes(block));
+        const check = latestCheckByBlock.get(block);
         if (!check) continue;
         for (const candidate of check.candidates) {
           if (!options.isPlayer(candidate.characterName) || !candidate.attributeName.trim()) continue;

@@ -41,6 +41,8 @@ interface IndexedSpeakerAlias {
 export interface DialogueSpeakerIndex {
   aliases: readonly IndexedSpeakerAlias[];
   conflictAliasKeys: ReadonlySet<string>;
+  /** 按 primaryName 索引的首选别名，用于 O(1) 说话人继承查询（兼容无此字段的外部构造对象）。 */
+  primaryAliases?: ReadonlyMap<string, IndexedSpeakerAlias>;
 }
 
 interface QuoteRange {
@@ -114,6 +116,15 @@ const speechVerbs = [
 ];
 
 const speechVerbPattern = speechVerbs.map(escapeRegExp).join('|');
+const speakerEndingTailPattern = new RegExp(
+  `^(?:\\s*(?:[:：]\\s*)|\\s*(?:[,，、]?\\s*)?(?:${speechVerbPattern})(?:[^\\n「『“"'。！？!?]{0,18})?(?:[:：,，、]?\\s*))$`,
+);
+const bareNameTailPattern = /^\s*(?:[:：]?\s*)$/;
+const speakerStartingPrefixPattern = /^\s*(?:[,，。！？!?、]\s*)?/;
+const speakerStartingSuffixPattern = new RegExp(
+  `^\\s*(?:${speechVerbPattern})(?:[^\\n「『“"'‘’。！？!?]{0,18})?[。！？!?]?`,
+);
+const speechVerbTestPattern = new RegExp(speechVerbPattern);
 const systemBlockPattern = /<meta:检定结果(?:\s[^>]*)?>[\s\S]*?<\/meta:检定结果>/gi;
 
 const punctuationPattern = /[。！？!?；;]/;
@@ -168,9 +179,20 @@ export const createDialogueSpeakerIndex = (speakers: readonly DialogueIndentSpea
     }
   }
 
+  const aliases = [...deduped.values()].sort(
+    (left, right) => right.length - left.length || left.alias.localeCompare(right.alias),
+  );
+  const primaryAliases = new Map<string, IndexedSpeakerAlias>();
+  for (const alias of aliases) {
+    if (!primaryAliases.has(alias.primaryName)) {
+      primaryAliases.set(alias.primaryName, alias);
+    }
+  }
+
   return {
-    aliases: [...deduped.values()].sort((left, right) => right.length - left.length || left.alias.localeCompare(right.alias)),
+    aliases,
     conflictAliasKeys,
+    primaryAliases,
   };
 };
 
@@ -266,7 +288,9 @@ const resolveDialogueCandidate = (
   if (strategy !== 'conservative' && previousSpeakerPrimaryName) {
     const between = previousDialogueEnd >= 0 ? text.slice(previousDialogueEnd, quoteRange.openIndex) : '';
     if (canInheritPreviousSpeaker(between, speakerIndex)) {
-      const inheritedAlias = speakerIndex.aliases.find(alias => alias.primaryName === previousSpeakerPrimaryName);
+      const inheritedAlias =
+        speakerIndex.primaryAliases?.get(previousSpeakerPrimaryName) ??
+        speakerIndex.aliases.find(alias => alias.primaryName === previousSpeakerPrimaryName);
       if (inheritedAlias) {
         return {
           match: {
@@ -305,8 +329,6 @@ const findSpeakerEndingContext = (
 ): SpeakerContextMatch | null => {
   const trimmedEnd = context.length - context.trimEnd().length;
   const effectiveContext = context.slice(0, context.length - trimmedEnd);
-  const tailPattern = new RegExp(`^(?:\\s*(?:[:：]\\s*)|\\s*(?:[,，、]?\\s*)?(?:${speechVerbPattern})(?:[^\\n「『“"'。！？!?]{0,18})?(?:[:：,，、]?\\s*))$`);
-  const bareNameTailPattern = /^\s*(?:[:：]?\s*)$/;
 
   for (const alias of speakerIndex.aliases) {
     if (!allowShortAlias && alias.length <= 1) {
@@ -317,7 +339,7 @@ const findSpeakerEndingContext = (
       continue;
     }
     const tail = effectiveContext.slice(aliasStart + alias.alias.length);
-    if (!tailPattern.test(tail) && !bareNameTailPattern.test(tail)) {
+    if (!speakerEndingTailPattern.test(tail) && !bareNameTailPattern.test(tail)) {
       continue;
     }
     const prefix = effectiveContext.slice(0, aliasStart);
@@ -337,9 +359,6 @@ const findSpeakerStartingContext = (
   speakerIndex: DialogueSpeakerIndex,
   allowShortAlias: boolean,
 ): SpeakerContextMatch | null => {
-  const prefixPattern = /^\s*(?:[,，。！？!?、]\s*)?/;
-  const suffixPattern = new RegExp(`^\\s*(?:${speechVerbPattern})(?:[^\\n「『“"'‘’。！？!?]{0,18})?[。！？!?]?`);
-
   for (const alias of speakerIndex.aliases) {
     if (!allowShortAlias && alias.length <= 1) {
       continue;
@@ -349,11 +368,11 @@ const findSpeakerStartingContext = (
       continue;
     }
     const prefix = context.slice(0, aliasStart);
-    if (!prefixPattern.test(prefix) || prefix.trim().replace(/[,，。！？!?、]/g, '')) {
+    if (!speakerStartingPrefixPattern.test(prefix) || prefix.trim().replace(/[,，。！？!?、]/g, '')) {
       continue;
     }
     const suffix = context.slice(aliasStart + alias.alias.length);
-    const suffixMatch = suffix.match(suffixPattern);
+    const suffixMatch = suffix.match(speakerStartingSuffixPattern);
     if (!suffixMatch) {
       continue;
     }
@@ -370,7 +389,7 @@ const findAggressiveContextMatch = (
 ): DialogueSpeakerMatch | null => {
   const candidates = new Map<string, DialogueSpeakerMatch>();
   const nearbyText = `${prefixContext.slice(-48)}\n${suffixContext.slice(0, 48)}`;
-  if (!new RegExp(speechVerbPattern).test(nearbyText)) {
+  if (!speechVerbTestPattern.test(nearbyText)) {
     return null;
   }
 
@@ -424,9 +443,13 @@ const collectIgnoredRanges = (text: string): IgnoredRange[] => {
 const collectQuoteRanges = (text: string, ignoredRanges: readonly IgnoredRange[]): QuoteRange[] => {
   const ranges: QuoteRange[] = [];
   let index = 0;
+  let ignoredCursor = 0;
   while (index < text.length) {
-    if (isIgnoredIndex(index, ignoredRanges)) {
-      index += 1;
+    while (ignoredCursor < ignoredRanges.length && ignoredRanges[ignoredCursor].end <= index) {
+      ignoredCursor += 1;
+    }
+    if (ignoredCursor < ignoredRanges.length && index >= ignoredRanges[ignoredCursor].start) {
+      index = ignoredRanges[ignoredCursor].end;
       continue;
     }
     const openChar = text[index];
@@ -436,7 +459,7 @@ const collectQuoteRanges = (text: string, ignoredRanges: readonly IgnoredRange[]
       continue;
     }
 
-    const closeIndex = findClosingQuote(text, index + 1, closeChar, ignoredRanges);
+    const closeIndex = findClosingQuote(text, index + 1, closeChar, ignoredRanges, ignoredCursor);
     if (closeIndex < 0) {
       index += 1;
       continue;
@@ -452,11 +475,21 @@ const collectQuoteRanges = (text: string, ignoredRanges: readonly IgnoredRange[]
   return ranges;
 };
 
-const findClosingQuote = (text: string, startIndex: number, closeChar: string, ignoredRanges: readonly IgnoredRange[]): number => {
+const findClosingQuote = (
+  text: string,
+  startIndex: number,
+  closeChar: string,
+  ignoredRanges: readonly IgnoredRange[],
+  startIgnoredCursor = 0,
+): number => {
   let index = startIndex;
+  let ignoredCursor = startIgnoredCursor;
   while (index < text.length) {
-    if (isIgnoredIndex(index, ignoredRanges)) {
-      index += 1;
+    while (ignoredCursor < ignoredRanges.length && ignoredRanges[ignoredCursor].end <= index) {
+      ignoredCursor += 1;
+    }
+    if (ignoredCursor < ignoredRanges.length && index >= ignoredRanges[ignoredCursor].start) {
+      index = ignoredRanges[ignoredCursor].end;
       continue;
     }
     if (text.startsWith(closeChar, index)) {
@@ -466,9 +499,6 @@ const findClosingQuote = (text: string, startIndex: number, closeChar: string, i
   }
   return -1;
 };
-
-const isIgnoredIndex = (index: number, ignoredRanges: readonly IgnoredRange[]): boolean =>
-  ignoredRanges.some(range => index >= range.start && index < range.end);
 
 const findContextStart = (text: string, quoteStart: number): number => {
   const windowStart = Math.max(0, quoteStart - 96);

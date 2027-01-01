@@ -22,6 +22,8 @@ export function createReviewSnapshotStore(options: SnapshotStoreOptions) {
   let initialization: Promise<void> | null = null;
   let queue: Promise<boolean> = Promise.resolve(true);
   let closed = false;
+  let pendingSaves = new Map<string, ReviewSnapshot>();
+  let saveScheduled = false;
   const entryFor = (contextId: string) => {
     let entry = cache.get(contextId);
     if (!entry) {
@@ -144,6 +146,23 @@ export function createReviewSnapshotStore(options: SnapshotStoreOptions) {
     queue = result;
     return result;
   };
+  const scheduleSave = () => {
+    if (saveScheduled) return;
+    saveScheduled = true;
+    void enqueue('save', async () => {
+      const batch = pendingSaves;
+      pendingSaves = new Map();
+      saveScheduled = false;
+      if (batch.size === 0) return;
+      const firstContextId = batch.keys().next().value!;
+      await initialize(firstContextId);
+      await transact('readwrite', store => {
+        batch.forEach((snapshot, contextId) => {
+          store.put(snapshot, contextId);
+        });
+      });
+    });
+  };
   return {
     isReady: (contextId: string) => cache.get(contextId)?.ready === true,
     prepare(contextId: string): Promise<boolean> {
@@ -168,24 +187,30 @@ export function createReviewSnapshotStore(options: SnapshotStoreOptions) {
       });
       return entry.loading;
     },
+    /** 只读无克隆访问内存基线，供只读 Diff/校验场景避免整库 structuredClone。调用方禁止原地修改返回对象。 */
+    peek(contextId: string): Readonly<ReviewSnapshot> | null {
+      const entry = cache.get(contextId);
+      return entry?.ready && entry.value ? entry.value : null;
+    },
     get(contextId: string): ReviewSnapshot | null {
       const entry = cache.get(contextId);
       return entry?.ready && entry.value ? clone(entry.value) : null;
     },
     set(contextId: string, value: ReviewSnapshot): boolean {
       if (closed) return false;
+      const entry = entryFor(contextId);
+      // 传入与当前已缓存基线完全相同的只读对象引用且上下文一致时，跳过冗余深拷贝与重复写盘。
+      if (entry.ready && entry.value === value && entry.value._contextId === contextId) {
+        return true;
+      }
       try {
-        const snapshot = clone({ ...value, _contextId: contextId });
-        const entry = entryFor(contextId);
+        const snapshot =
+          value._contextId === contextId ? clone(value) : clone({ ...value, _contextId: contextId });
         entry.value = snapshot;
         entry.ready = true;
         entry.revision++;
-        void enqueue('save', async () => {
-          await initialize(contextId);
-          await transact('readwrite', store => {
-            store.put(snapshot, contextId);
-          });
-        });
+        pendingSaves.set(contextId, snapshot);
+        scheduleSave();
         return true;
       } catch (error) {
         options.onError(error, 'clone');
@@ -196,6 +221,7 @@ export function createReviewSnapshotStore(options: SnapshotStoreOptions) {
     clear(): Promise<boolean> {
       if (closed) return Promise.resolve(false);
       cache.clear();
+      pendingSaves.clear();
       return enqueue('clear', async () => {
         await transact('readwrite', store => {
           store.clear();

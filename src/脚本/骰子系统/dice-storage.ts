@@ -11,6 +11,7 @@ type StoredValue = { value: string | null };
 /** 保留原始字符串语义，统一承接 JSON、布尔开关和按聊天隔离的存档。 */
 export function createDiceStorage(options: Options) {
   const cache = new Map<string, string>();
+  let cachedKeys: string[] | null = null;
   let database: IDBDatabase | null = null;
   let initialization: Promise<void> | null = null;
   let queue: Promise<void> = Promise.resolve();
@@ -20,6 +21,23 @@ export function createDiceStorage(options: Options) {
   let closing = false;
   let pending = new Map<string, string | null>();
   let scheduled = false;
+  const invalidateKeysCache = () => {
+    cachedKeys = null;
+  };
+  const setCacheEntry = (key: string, value: string) => {
+    const isNewKey = !cache.has(key);
+    cache.set(key, value);
+    if (isNewKey) invalidateKeysCache();
+  };
+  const deleteCacheEntry = (key: string) => {
+    if (cache.delete(key)) invalidateKeysCache();
+  };
+  const clearCacheEntries = () => {
+    if (cache.size > 0) {
+      cache.clear();
+      invalidateKeysCache();
+    }
+  };
   const open = (): Promise<IDBDatabase> =>
     new Promise((resolve, reject) => {
       const request = options.indexedDB.open('acu_dice_storage', 1);
@@ -111,6 +129,33 @@ export function createDiceStorage(options: Options) {
         });
       }
       await transaction('readonly', (store, result) => {
+        if (typeof store.getAllKeys === 'function' && typeof store.getAll === 'function') {
+          let keys: IDBValidKey[] | null = null;
+          let values: StoredValue[] | null = null;
+          const finishIfReady = () => {
+            if (!keys || !values) return;
+            const count = Math.min(keys.length, values.length);
+            for (let i = 0; i < count; i++) {
+              const key = String(keys[i]);
+              const record = values[i] as StoredValue | null;
+              if (record && typeof record.value === 'string' && options.ownsKey(key)) {
+                setCacheEntry(key, record.value);
+              }
+            }
+            result(undefined);
+          };
+          const keysRequest = store.getAllKeys();
+          const valuesRequest = store.getAll();
+          keysRequest.onsuccess = () => {
+            keys = keysRequest.result || [];
+            finishIfReady();
+          };
+          valuesRequest.onsuccess = () => {
+            values = (valuesRequest.result || []) as StoredValue[];
+            finishIfReady();
+          };
+          return;
+        }
         const request = store.openCursor();
         request.onsuccess = () => {
           const cursor = request.result;
@@ -120,7 +165,7 @@ export function createDiceStorage(options: Options) {
           }
           const record = cursor.value as StoredValue | null;
           if (record && typeof record.value === 'string' && options.ownsKey(String(cursor.key)))
-            cache.set(String(cursor.key), record.value);
+            setCacheEntry(String(cursor.key), record.value);
           cursor.continue();
         };
       });
@@ -138,7 +183,7 @@ export function createDiceStorage(options: Options) {
       initialized = true;
       if (removed > 0) options.onMigrated?.(removed);
     })().catch(error => {
-      cache.clear();
+      clearCacheEntries();
       database?.close();
       database = null;
       options.onError(error, 'initialize');
@@ -150,8 +195,7 @@ export function createDiceStorage(options: Options) {
     if (!initialized || closing) throw new Error('骰子存储未就绪或正在关闭');
     if (key !== undefined && !options.ownsKey(key)) throw new Error(`拒绝操作非骰子存储键：${key}`);
   };
-  const persist = (changes: ReadonlyMap<string, string | null>) => {
-    changes.forEach((value, key) => pending.set(key, value));
+  const schedulePersist = () => {
     if (scheduled) return;
     scheduled = true;
     queue = queue
@@ -169,6 +213,14 @@ export function createDiceStorage(options: Options) {
         options.onError(error, 'save');
       });
   };
+  const persistOne = (key: string, value: string | null) => {
+    pending.set(key, value);
+    schedulePersist();
+  };
+  const persist = (changes: ReadonlyMap<string, string | null>) => {
+    changes.forEach((value, key) => pending.set(key, value));
+    schedulePersist();
+  };
   return {
     ready,
     get length() {
@@ -177,7 +229,9 @@ export function createDiceStorage(options: Options) {
     },
     key(index: number): string | null {
       check();
-      return [...cache.keys()][index] ?? null;
+      if (!Number.isInteger(index) || index < 0 || index >= cache.size) return null;
+      if (cachedKeys === null) cachedKeys = [...cache.keys()];
+      return cachedKeys[index] ?? null;
     },
     getItem(key: string): string | null {
       check(key);
@@ -186,18 +240,18 @@ export function createDiceStorage(options: Options) {
     setItem(key: string, value: string) {
       check(key);
       const text = String(value);
-      cache.set(key, text);
-      persist(new Map([[key, text]]));
+      setCacheEntry(key, text);
+      persistOne(key, text);
     },
     removeItem(key: string) {
       check(key);
-      cache.delete(key);
-      persist(new Map([[key, null]]));
+      deleteCacheEntry(key);
+      persistOne(key, null);
     },
     clear() {
       check();
       const changes = new Map([...cache.keys()].map(key => [key, null] as const));
-      cache.clear();
+      clearCacheEntries();
       if (changes.size > 0) persist(changes);
     },
     async flush() {

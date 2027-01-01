@@ -1,16 +1,17 @@
 {
-  "latest": "6.33.0",
+  "latest": "6.34.0",
   "minSafe": "",
   "url": "https://github.com/Ice-wilderness/SillyTavern-Helper/tree/main/releases/%E9%AA%B0%E5%AD%90%E7%B3%BB%E7%BB%9F",
   "notes": [
-    "接入脚本在线自动更新系统：支持 GitHub / jsDelivr 多源定时检查更新、远程公告展示与免口令一键原地无损更新（体积 + SHA-256 完整性校验）",
-    "修复带括号列名（如「对主角的了解(已知)」「对主角的了解(未知)」）默认被截断无法显示全的问题，并在手动开启去括号模式时自动保护同名冲突列"
+    "整体编辑保存链路大幅提速：多列编辑改用单次 updateRow 提交并优化批量刷新等待，消除保存卡顿；补充弹窗提交锁防重复点击，修复数字 0 被清空及换行伪变更问题",
+    "全面适配新版数据库（3.1.0）：静音接入 features.set(\"silentModeEnabled\") 并兼容 .acu-notice-bubble 气泡；修复 V2 主界面 open() 入口与优先调用无头 manualUpdate()；补齐列锁识别、零层接管降级、模板 uid/row_id/别名/preserve_text 校验兼容，移除旧 V1 字段直写与废弃 UI 覆写文件",
+    "全运行态性能优化：消除表格渲染逐卡全库深拷贝，优化扭蛋心跳、首次加载同步与全局 MutationObserver，升级 IndexedDB 批量预热/索引查询/只读快照复用、对话缩进正则/头像并发渲染与按需字体加载"
   ],
   "notice": "",
   "announcementPath": "",
   "package": {
     "path": "releases/骰子系统/骰子系统-酒馆脚本（一键导入版）.json",
-    "size": 2540227,
-    "sha256": "6d90cdf9fd43f8659ca1ef73aed9aa3e7930b5de7079ed1cec28a4d40c5f6524"
+    "size": 2563291,
+    "sha256": "a94bfdf276d4d7fc6feb559a9834b260eeade47c911ad941313934153ce6d5b1"
   }
 }

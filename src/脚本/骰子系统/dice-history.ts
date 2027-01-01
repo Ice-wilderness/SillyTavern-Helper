@@ -108,10 +108,25 @@ export function restoreDiceHistoryRecord(record: StoredDiceHistoryRecord): Recor
   };
 }
 
+export type DiceHistoryScope = 'chat' | 'character' | 'global';
+export type DiceHistoryContext = { chatId: string; characterId: string };
+export type DiceHistoryQueryStrategy =
+  | 'empty'
+  | 'index:chatCharacter'
+  | 'index:chatId'
+  | 'index:characterId'
+  | 'full_scan';
+
+export type DiceHistoryIndexQueryPlan = {
+  strategy: DiceHistoryQueryStrategy;
+  indexName?: 'chatCharacter' | 'chatId' | 'characterId';
+  key?: IDBValidKey;
+};
+
 export function filterDiceHistoryByScope<T extends { chatId: string; characterId: string }>(
   records: T[],
-  scope: 'chat' | 'character' | 'global',
-  context: { chatId: string; characterId: string },
+  scope: DiceHistoryScope,
+  context: DiceHistoryContext,
 ): T[] {
   if (scope === 'global') return records;
   if (scope === 'character') {
@@ -125,4 +140,64 @@ export function filterDiceHistoryByScope<T extends { chatId: string; characterId
       item.chatId === context.chatId &&
       (context.characterId === 'unknown_character' || item.characterId === context.characterId),
   );
+}
+
+/** 根据查询范围和当前对象存储实际存在的索引选择最优 IndexedDB 读取策略；旧库缺索引时自动回退全表扫描。 */
+export function selectDiceHistoryIndexQuery(
+  store: Pick<IDBObjectStore, 'indexNames'>,
+  scope: DiceHistoryScope,
+  context: DiceHistoryContext,
+): DiceHistoryIndexQueryPlan {
+  if (scope === 'global') return { strategy: 'full_scan' };
+  const hasIndex = (name: string): boolean => {
+    const names = store.indexNames;
+    if (!names) return false;
+    if (typeof names.contains === 'function') return names.contains(name);
+    return Array.from(names).includes(name);
+  };
+  if (scope === 'character') {
+    if (context.characterId === 'unknown_character') return { strategy: 'empty' };
+    if (hasIndex('characterId')) {
+      return { strategy: 'index:characterId', indexName: 'characterId', key: context.characterId };
+    }
+    return { strategy: 'full_scan' };
+  }
+  if (context.chatId === 'unknown_chat') return { strategy: 'empty' };
+  if (context.characterId !== 'unknown_character' && hasIndex('chatCharacter')) {
+    return {
+      strategy: 'index:chatCharacter',
+      indexName: 'chatCharacter',
+      key: [context.chatId, context.characterId],
+    };
+  }
+  if (context.characterId === 'unknown_character' && hasIndex('chatId')) {
+    return { strategy: 'index:chatId', indexName: 'chatId', key: context.chatId };
+  }
+  return { strategy: 'full_scan' };
+}
+
+/** 优先通过已建 IndexedDB 索引按范围读取历史记录；仅在全局查询或旧库缺少对应索引时回退全表扫描。 */
+export function queryDiceHistoryByScope<T extends { chatId: string; characterId: string } = StoredDiceHistoryRecord>(
+  store: IDBObjectStore,
+  scope: DiceHistoryScope,
+  context: DiceHistoryContext,
+  keyRange?: Pick<typeof IDBKeyRange, 'only'>,
+): Promise<T[]> {
+  const plan = selectDiceHistoryIndexQuery(store, scope, context);
+  if (plan.strategy === 'empty') return Promise.resolve([]);
+  return new Promise<T[]>((resolve, reject) => {
+    let request: IDBRequest<T[]>;
+    if (plan.indexName && plan.key !== undefined) {
+      const rangeCtor = keyRange ?? (typeof IDBKeyRange !== 'undefined' ? IDBKeyRange : undefined);
+      const query = rangeCtor && typeof rangeCtor.only === 'function' ? rangeCtor.only(plan.key) : plan.key;
+      request = store.index(plan.indexName).getAll(query) as IDBRequest<T[]>;
+    } else {
+      request = store.getAll() as IDBRequest<T[]>;
+    }
+    request.onsuccess = () => {
+      const records = (request.result || []) as T[];
+      resolve(plan.strategy === 'full_scan' ? filterDiceHistoryByScope(records, scope, context) : records);
+    };
+    request.onerror = () => reject(request.error || new Error('读取掷骰历史记录失败'));
+  });
 }

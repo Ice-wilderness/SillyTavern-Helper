@@ -452,19 +452,21 @@ export const createDialogueIndentRenderer = (deps: DialogueIndentRendererDepende
     });
   };
 
-  const rebuildDialogueNameAliasRegistry = (): void => {
+  const loadDialogueTables = (): Record<string, DialogueTable> | null => {
+    const rawData = deps.getCachedRawData() || deps.getTableData();
+    return rawData ? deps.processJsonData(rawData) : null;
+  };
+
+  const buildDialogueIndentSpeakers = async (): Promise<DialogueIndentSpeaker[]> => {
+    let tables: Record<string, DialogueTable> | null = null;
     try {
-      const rawData = deps.getCachedRawData() || deps.getTableData();
-      if (rawData) {
-        deps.rebuildNameAliases(deps.processJsonData(rawData));
+      tables = loadDialogueTables();
+      if (tables) {
+        deps.rebuildNameAliases(tables);
       }
     } catch (error) {
       deps.warn('正文头像渲染刷新角色别名失败', error);
     }
-  };
-
-  const buildDialogueIndentSpeakers = async (): Promise<DialogueIndentSpeaker[]> => {
-    rebuildDialogueNameAliasRegistry();
 
     const speakers = new Map<string, DialogueIndentSpeaker>();
     const avatarMap = deps.getAvatarAll();
@@ -480,22 +482,23 @@ export const createDialogueIndentRenderer = (deps: DialogueIndentRendererDepende
     }
 
     try {
-      const rawData = deps.getCachedRawData() || deps.getTableData();
-      const tables = deps.processJsonData(rawData);
-      Object.entries(tables).forEach(([tableName, table]) => {
-        if (!deps.isCharacterTable(tableName) || !Array.isArray(table.headers) || !Array.isArray(table.rows)) {
-          return;
-        }
-        const nameIndex = deps.findNameColumnIndex(table.headers, 1);
-        table.rows.forEach(row => {
-          const name = Array.isArray(row) ? row[nameIndex] : '';
-          const rawName = String(name ?? '').trim();
-          const resolvedName = deps.getAvatarPrimaryName(rawName);
-          if (resolvedName && (avatarMap[resolvedName] || avatarMap[rawName])) {
-            addDialogueSpeaker(speakers, resolvedName, deps.getCharacterNameCandidates(name));
+      const resolvedTables = tables ?? loadDialogueTables();
+      if (resolvedTables) {
+        Object.entries(resolvedTables).forEach(([tableName, table]) => {
+          if (!deps.isCharacterTable(tableName) || !Array.isArray(table.headers) || !Array.isArray(table.rows)) {
+            return;
           }
+          const nameIndex = deps.findNameColumnIndex(table.headers, 1);
+          table.rows.forEach(row => {
+            const name = Array.isArray(row) ? row[nameIndex] : '';
+            const rawName = String(name ?? '').trim();
+            const resolvedName = deps.getAvatarPrimaryName(rawName);
+            if (resolvedName && (avatarMap[resolvedName] || avatarMap[rawName])) {
+              addDialogueSpeaker(speakers, resolvedName, deps.getCharacterNameCandidates(name));
+            }
+          });
         });
-      });
+      }
     } catch (error) {
       deps.warn('正文头像渲染读取角色表名称失败', error);
     }
@@ -611,11 +614,11 @@ export const createDialogueIndentRenderer = (deps: DialogueIndentRendererDepende
     return String(url).replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, '').replace(/\r/g, '');
   };
 
-  const renderDialogueQuoteSegment = async (
+  const renderDialogueQuoteSegmentWithAvatar = (
     segment: Extract<DialogueIndentSegment, { type: 'dialogue' }>,
     messageId: number | string,
-  ): Promise<string> => {
-    const avatarUrl = await deps.getAvatarAsync(segment.speakerPrimaryName);
+    avatarUrl: string | null | undefined,
+  ): string => {
     if (!avatarUrl) {
       return renderMessageTextFragment(segment.sourceText, messageId);
     }
@@ -650,16 +653,39 @@ export const createDialogueIndentRenderer = (deps: DialogueIndentRendererDepende
     ].join('');
   };
 
+  const preloadDialogueSpeakerAvatars = async (
+    speakerNames: ReadonlySet<string>,
+  ): Promise<Map<string, string | null | undefined>> => {
+    const avatarCache = new Map<string, string | null | undefined>();
+    if (speakerNames.size === 0) return avatarCache;
+    const entries = await Promise.all(
+      [...speakerNames].map(async speakerName => [speakerName, await deps.getAvatarAsync(speakerName)] as const),
+    );
+    for (const [speakerName, avatarUrl] of entries) {
+      avatarCache.set(speakerName, avatarUrl);
+    }
+    return avatarCache;
+  };
+
   const renderDialogueIndentSegmentsHtml = async (
     segments: readonly DialogueIndentSegment[],
     messageId: number | string,
+    avatarCache?: ReadonlyMap<string, string | null | undefined>,
   ): Promise<string> => {
+    let resolvedCache = avatarCache;
+    if (!resolvedCache) {
+      const uniqueSpeakers = new Set<string>();
+      for (const segment of segments) {
+        if (segment.type === 'dialogue') uniqueSpeakers.add(segment.speakerPrimaryName);
+      }
+      resolvedCache = await preloadDialogueSpeakerAvatars(uniqueSpeakers);
+    }
     const parts: string[] = [];
     for (const segment of segments) {
       if (segment.type === 'text') {
         parts.push(renderMessageTextFragment(segment.text, messageId));
       } else {
-        parts.push(await renderDialogueQuoteSegment(segment, messageId));
+        parts.push(renderDialogueQuoteSegmentWithAvatar(segment, messageId, resolvedCache.get(segment.speakerPrimaryName)));
       }
     }
     return parts.join('');
@@ -675,6 +701,38 @@ export const createDialogueIndentRenderer = (deps: DialogueIndentRendererDepende
     const chunks = splitDialogueIndentTextByFrontendBlocks(messageText);
     let hasDialogue = false;
     let hasFrontendBlock = false;
+    const uniqueSpeakers = new Set<string>();
+    const parsedEntries: Array<
+      | { type: 'frontend'; text: string }
+      | { type: 'raw'; text: string }
+      | { type: 'segments'; segments: DialogueIndentSegment[] }
+    > = [];
+
+    for (const chunk of chunks) {
+      if (chunk.type === 'frontend') {
+        hasFrontendBlock = true;
+        parsedEntries.push({ type: 'frontend', text: chunk.text });
+        continue;
+      }
+
+      const parts = splitDialogueIndentTextByTagFilter(chunk.text, tagFilter);
+      for (const part of parts) {
+        if (!part.renderable) {
+          parsedEntries.push({ type: 'raw', text: part.text });
+          continue;
+        }
+        const segments = parseDialogueIndentSegments(part.text, speakerIndex, strategy);
+        if (hasDialogueQuoteSegments(segments)) {
+          hasDialogue = true;
+          for (const segment of segments) {
+            if (segment.type === 'dialogue') uniqueSpeakers.add(segment.speakerPrimaryName);
+          }
+        }
+        parsedEntries.push({ type: 'segments', segments });
+      }
+    }
+
+    const avatarCache = hasDialogue ? await preloadDialogueSpeakerAvatars(uniqueSpeakers) : new Map();
     const items: DialogueIndentRenderItem[] = [];
     const pushHtml = (html: string): void => {
       if (!html) return;
@@ -686,46 +744,47 @@ export const createDialogueIndentRenderer = (deps: DialogueIndentRendererDepende
       items.push({ type: 'html', html });
     };
 
-    for (const chunk of chunks) {
-      if (chunk.type === 'frontend') {
-        hasFrontendBlock = true;
-        items.push({
-          type: 'frontend',
-          sourceText: chunk.text,
-        });
-        continue;
-      }
-
-      const parts = splitDialogueIndentTextByTagFilter(chunk.text, tagFilter);
-      for (const part of parts) {
-        if (!part.renderable) {
-          pushHtml(renderMessageTextFragment(part.text, messageId));
-          continue;
-        }
-        const segments = parseDialogueIndentSegments(part.text, speakerIndex, strategy);
-        if (hasDialogueQuoteSegments(segments)) {
-          hasDialogue = true;
-        }
-        pushHtml(await renderDialogueIndentSegmentsHtml(segments, messageId));
+    for (const entry of parsedEntries) {
+      if (entry.type === 'frontend') {
+        items.push({ type: 'frontend', sourceText: entry.text });
+      } else if (entry.type === 'raw') {
+        pushHtml(renderMessageTextFragment(entry.text, messageId));
+      } else {
+        pushHtml(await renderDialogueIndentSegmentsHtml(entry.segments, messageId, avatarCache));
       }
     }
 
     return { items, hasDialogue, hasFrontendBlock };
   };
 
+  /** 双 32-bit FNV-1a 拼接为 64-bit 轻量确定性指纹，避免将整段正文直接写入 DOM 属性。 */
+  const hashRenderPayload = (payload: string): string => {
+    let hashA = 0x811c9dc5;
+    let hashB = 0x9e3779b9;
+    for (let i = 0; i < payload.length; i++) {
+      const code = payload.charCodeAt(i);
+      hashA ^= code;
+      hashA = Math.imul(hashA, 0x01000193);
+      hashB ^= code + ((i & 0xff) << 8);
+      hashB = Math.imul(hashB, 0x85ebca6b);
+    }
+    return `${(hashA >>> 0).toString(16).padStart(8, '0')}${(hashB >>> 0).toString(16).padStart(8, '0')}`;
+  };
+
   const createRenderHash = (
     messageText: string,
     config: { enabled: boolean; strategy: DialogueIndentStrategy; tagFilter: DialogueIndentTagFilter },
   ): string => {
-    return [
+    const payload = [
       DIALOGUE_INDENT_RENDER_VERSION,
       config.enabled ? '1' : '0',
       config.strategy,
       normalizeDialogueIndentTagList(config.tagFilter.whitelist).join(','),
       normalizeDialogueIndentTagList(config.tagFilter.blacklist).join(','),
-      deps.getConfig().theme,
+      String(deps.getConfig().theme ?? ''),
       messageText,
     ].join('\u0001');
+    return `v${DIALOGUE_INDENT_RENDER_VERSION}:${messageText.length}:${hashRenderPayload(payload)}`;
   };
 
   const renderLatest = async (): Promise<void> => {

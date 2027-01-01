@@ -228,3 +228,59 @@ test('真实防抖渲染函数记录异步异常，下一次更新仍能渲染',
   timer();
   assert.equal(renders, 1);
 });
+
+test('新版数据库 3.1.0 提供 unregisterTableFillStartCallback 时，dispose 会真正注销填表开始回调并透传 persisted 元信息', () => {
+  const f = fixture();
+  let fillStartUnregistered = 0;
+  f.api.unregisterTableFillStartCallback = callback => {
+    const index = f.state.tableFillStartCallbacks.indexOf(callback);
+    if (index > -1) {
+      f.state.tableFillStartCallbacks.splice(index, 1);
+      fillStartUnregistered++;
+    }
+  };
+
+  const events = [];
+  const sub = subscribeDatabaseUpdates(f.api, {
+    onUpdate: (tableData, meta) => events.push({ kind: 'update', hasData: Boolean(tableData), persisted: meta?.persisted }),
+    onFillStart: () => events.push({ kind: 'fill_start' }),
+    onError: assert.fail,
+  });
+
+  f.api._notifyTableFillStart();
+  f.api._notifyTableUpdate({ persisted: false });
+  f.api._notifyTableUpdate({ persisted: true });
+  assert.equal(f.state.tableUpdateCallbacks.length, 1);
+  assert.equal(f.state.tableFillStartCallbacks.length, 1);
+
+  sub.dispose();
+  assert.equal(fillStartUnregistered, 1);
+  assert.equal(f.state.tableUpdateCallbacks.length, 0);
+  assert.equal(f.state.tableFillStartCallbacks.length, 0);
+
+  f.api._notifyTableFillStart();
+  f.api._notifyTableUpdate();
+  assert.deepEqual(events, [
+    { kind: 'fill_start' },
+    { kind: 'update', hasData: true, persisted: false },
+    { kind: 'update', hasData: true, persisted: true },
+  ]);
+});
+
+test('unregisterTableFillStartCallback 抛出异常时记录 unsubscribe 错误，但仍彻底阻断后续触发', () => {
+  const f = fixture();
+  const errors = [];
+  f.api.unregisterTableFillStartCallback = () => {
+    throw new Error('取消填表开始回调失败');
+  };
+  const sub = subscribeDatabaseUpdates(f.api, {
+    onUpdate: assert.fail,
+    onFillStart: assert.fail,
+    onError: (error, phase) => errors.push({ phase, ...describeDatabaseCallbackError(error) }),
+  });
+  sub.dispose();
+  f.api._notifyTableFillStart();
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].phase, 'unsubscribe');
+  assert.equal(errors[0].message, '取消填表开始回调失败');
+});

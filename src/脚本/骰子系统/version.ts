@@ -1,6 +1,6 @@
 import { defineScriptUpdateConfig } from '@util/script-updater';
 
-export const DICE_VERSION = '6.33.0';
+export const DICE_VERSION = '6.34.0';
 export const DICE_SCRIPT_BASE_NAME = '骰子系统';
 export const DICE_SCRIPT_NAME = `${DICE_SCRIPT_BASE_NAME} v${DICE_VERSION}`;
 /**
@@ -17,14 +17,15 @@ export const DICE_UPDATE_STORAGE_KEY = 'acu_dice_update_notice_v1';
 /**
  * 嵌入到编译产物中的版本标识字符串（必须为字面量，确保 Terser 压缩后保持原样用于更新包完整性校验）
  */
-export const DICE_VERSION_MARKER = '__DICE_SYSTEM_VERSION__:6.33.0__';
+export const DICE_VERSION_MARKER = '__DICE_SYSTEM_VERSION__:6.34.0__';
 
 /**
  * 当前版本的发布说明（export-package.mjs 打包时会自动同步到 releases/骰子系统/update.json）
  */
 export const DICE_RELEASE_NOTES: readonly string[] = [
-  '接入脚本在线自动更新系统：支持 GitHub / jsDelivr 多源定时检查更新、远程公告展示与免口令一键原地无损更新（体积 + SHA-256 完整性校验）',
-  '修复带括号列名（如「对主角的了解(已知)」「对主角的了解(未知)」）默认被截断无法显示全的问题，并在手动开启去括号模式时自动保护同名冲突列',
+  '整体编辑保存链路大幅提速：多列编辑改用单次 updateRow 提交并优化批量刷新等待，消除保存卡顿；补充弹窗提交锁防重复点击，修复数字 0 被清空及换行伪变更问题',
+  '全面适配新版数据库（3.1.0）：静音接入 features.set("silentModeEnabled") 并兼容 .acu-notice-bubble 气泡；修复 V2 主界面 open() 入口与优先调用无头 manualUpdate()；补齐列锁识别、零层接管降级、模板 uid/row_id/别名/preserve_text 校验兼容，移除旧 V1 字段直写与废弃 UI 覆写文件',
+  '全运行态性能优化：消除表格渲染逐卡全库深拷贝，优化扭蛋心跳、首次加载同步与全局 MutationObserver，升级 IndexedDB 批量预热/索引查询/只读快照复用、对话缩进正则/头像并发渲染与按需字体加载',
 ];
 
 export const DICE_UPDATE_CONFIG = defineScriptUpdateConfig({
